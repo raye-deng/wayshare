@@ -41,6 +41,11 @@ unsafe extern "C" {
     fn ws_virtual_create(serial: u32, id: *mut u32) -> *mut c_void;
     fn ws_virtual_mode(handle: *mut c_void, width: u32, height: u32, scale: u32, old_width: u32, old_height: u32) -> c_int;
     fn ws_virtual_destroy(handle: *mut c_void);
+    fn ws_virtual_make_primary(display: u32) -> *mut c_void;
+    fn ws_virtual_restore_primary(layout: *mut c_void);
+    fn ws_virtual_audio_display(layout: *mut c_void) -> u32;
+    fn ws_virtual_resize_primary(handle: *mut c_void, layout: *mut c_void, width: u32, height: u32,
+                                 scale: u32, old_width: u32, old_height: u32) -> c_int;
     fn ws_virtual_current(handle: *mut c_void, geometry: *mut u32) -> c_int;
     fn ws_display() -> u32;
     fn ws_display_size(display: u32, width: *mut u32, height: *mut u32);
@@ -189,6 +194,7 @@ struct VirtualDisplay {
     handle: NonNull<c_void>,
     id: u32,
     mode: AppliedDisplay,
+    layout: Option<NonNull<c_void>>,
 }
 
 // CoreGraphics operations use the display's dispatch queue. Rust serializes
@@ -201,18 +207,27 @@ impl VirtualDisplay {
         // CoreGraphics gives this wrapper one retained reference.
         let handle = NonNull::new(unsafe { ws_virtual_create(rand::random::<u32>() | 1, &mut id) })
             .context("CoreGraphics could not create a virtual display")?;
-        let mut display = Self { handle, id, mode };
+        let mut display = Self { handle, id, mode, layout: None };
         display.apply_or_read_back(mode, (0, 0))?;
+        display.layout = Some(NonNull::new(unsafe { ws_virtual_make_primary(id) })
+            .context("could not make the virtual display primary")?);
         let actual = display.mode;
-        info!(display_id = id, mode = ?actual, "created independent macOS virtual display");
+        info!(display_id = id, mode = ?actual, "created macOS virtual primary display");
         Ok(display)
     }
 
     fn apply_or_read_back(&mut self, requested: AppliedDisplay, previous: Extent) -> Result<()> {
-        let switched = unsafe {
-            ws_virtual_mode(self.handle.as_ptr(), requested.points.0.into(), requested.points.1.into(), requested.scale as u32, previous.0.into(), previous.1.into())
-        } != 0;
-        let mode = if switched { requested } else { self.read_back()? };
+        let (w, h, scale) = (requested.points.0.into(), requested.points.1.into(), requested.scale as u32);
+        let (old_w, old_h) = (previous.0.into(), previous.1.into());
+        let result = unsafe {
+            if let Some(layout) = self.layout {
+                ws_virtual_resize_primary(self.handle.as_ptr(), layout.as_ptr(), w, h, scale, old_w, old_h)
+            } else {
+                ws_virtual_mode(self.handle.as_ptr(), w, h, scale, old_w, old_h)
+            }
+        };
+        ensure!(result >= 0, "could not restore the virtual display as primary after resize");
+        let mode = if result == 1 { requested } else { self.read_back()? };
         if mode != requested {
             warn!(display_id = self.id, ?requested, actual = ?mode, "keeping the active virtual display mode");
         }
@@ -231,6 +246,9 @@ impl VirtualDisplay {
 
 impl Drop for VirtualDisplay {
     fn drop(&mut self) {
+        if let Some(layout) = self.layout.take() {
+            unsafe { ws_virtual_restore_primary(layout.as_ptr()) };
+        }
         unsafe { ws_virtual_destroy(self.handle.as_ptr()) };
         info!(display_id = self.id, "released macOS virtual display");
     }
@@ -295,6 +313,7 @@ impl DisplayControl for VirtualModes {
             }
             return Ok(Some(display.mode));
         }
+        ensure!(sessions.is_empty(), "another session owns the primary virtual display");
         let display = VirtualDisplay::new(applied)?;
         let actual = display.mode;
         sessions.insert(session, display);
@@ -478,13 +497,17 @@ impl HpBackend for MacHp {
         ensure!(!slot.as_ref().is_some_and(|s| s.owner != owner && s.running()), "media is in use");
         let video_offer = Offer::parse(&config.video1.offer).context("video media offer")?;
         let audio_offer = Offer::parse(&config.audio.offer).context("audio media offer")?;
-        let (id, applied) = {
+        let (id, applied, audio_display) = {
             let mut sessions = self.modes.sessions.lock().unwrap();
-            if let std::collections::hash_map::Entry::Vacant(entry) = sessions.entry(owner) {
-                entry.insert(VirtualDisplay::new(self.modes.initial)?);
+            if !sessions.contains_key(&owner) {
+                ensure!(sessions.is_empty(), "another session owns the primary virtual display");
+                sessions.insert(owner, VirtualDisplay::new(self.modes.initial)?);
             }
             let display = &sessions[&owner];
-            (display.id, display.mode)
+            let audio_display = display.layout.map_or(display.id, |layout| unsafe {
+                ws_virtual_audio_display(layout.as_ptr())
+            });
+            (display.id, display.mode, audio_display)
         };
         let (w, h) = applied.pixels;
         let params = |ssrc| AnswerParams { ssrc, local: None, stream_size: (w.into(), h.into()) };
@@ -514,9 +537,7 @@ impl HpBackend for MacHp {
         let audio_worker = if self.audio && audio_offer.mode == negotiation::MODE_AUDIO {
             let port = self.bind.port() + 2;
             let audio_params = AudioParams {
-                // In a headless session, WindowServer may replace its synthetic
-                // primary when the virtual display comes online.
-                display: unsafe { ws_display() },
+                display: audio_display,
                 local: SocketAddr::new(self.bind.ip(), port),
                 peer: SocketAddr::new(canonical_ip(peer.ip()), port),
                 ssrc: audio.ssrc,

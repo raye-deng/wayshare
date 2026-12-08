@@ -3,6 +3,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 @interface WSVirtualDescriptor : NSObject
 @property unsigned int vendorID, productID, serialNum, serialNumber;
@@ -167,4 +168,95 @@ void ws_virtual_destroy(void *handle) {
             [NSThread sleepForTimeInterval:0.025];
         }
     }
+}
+
+// Only one authenticated viewer owns this temporary layout. Never persist it
+// as the machine's login display configuration.
+enum { WSMaxDisplays = 32 };
+typedef struct {
+    CGDirectDisplayID target, main;
+    CGPoint targetOrigin;
+    uint32_t count;
+    CGDirectDisplayID ids[WSMaxDisplays];
+    CGPoint origins[WSMaxDisplays];
+} WSDisplayLayout;
+
+static CGError changePrimary(const WSDisplayLayout *layout, BOOL restore) {
+    CGDisplayConfigRef cfg = NULL;
+    CGError error = CGBeginDisplayConfiguration(&cfg);
+    if (error != kCGErrorSuccess) return error;
+    CGDirectDisplayID primary = restore ? layout->main : layout->target;
+    for (uint32_t i = 0; i < layout->count && !error; ++i) {
+        CGDirectDisplayID id = layout->ids[i];
+        if (id == primary || !CGDisplayIsActive(id) || CGDisplayIsInMirrorSet(id)) continue;
+        CGPoint p = layout->origins[i];
+        if (!restore) {
+            p.x -= layout->targetOrigin.x;
+            p.y -= layout->targetOrigin.y;
+        }
+        error = CGConfigureDisplayOrigin(cfg, id, (int32_t)p.x, (int32_t)p.y);
+    }
+    if (!error && restore && CGDisplayIsActive(layout->target)) {
+        CGPoint p = layout->targetOrigin;
+        error = CGConfigureDisplayOrigin(cfg, layout->target, (int32_t)p.x, (int32_t)p.y);
+    }
+    if (!error) error = CGConfigureDisplayOrigin(cfg, primary, 0, 0);
+    if (!error) return CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+    CGCancelDisplayConfiguration(cfg);
+    return error;
+}
+
+void ws_virtual_restore_primary(void *token) {
+    WSDisplayLayout *layout = token;
+    if (layout->main != layout->target && CGDisplayIsActive(layout->main) &&
+        CGMainDisplayID() == layout->target) {
+        CGError error = changePrimary(layout, YES);
+        if (error) fprintf(stderr, "restoring display layout failed: %d\n", error);
+    }
+    free(layout);
+}
+
+void *ws_virtual_make_primary(uint32_t target) {
+    if (!CGDisplayIsActive(target) || CGDisplayIsInMirrorSet(target)) return NULL;
+    WSDisplayLayout *layout = calloc(1, sizeof(*layout));
+    if (!layout) return NULL;
+    layout->target = target;
+    layout->main = CGMainDisplayID();
+    if (layout->main == target) return layout;
+    layout->targetOrigin = CGDisplayBounds(target).origin;
+    if (CGGetActiveDisplayList(WSMaxDisplays, layout->ids, &layout->count) != kCGErrorSuccess) {
+        free(layout);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < layout->count; ++i) {
+        layout->origins[i] = CGDisplayBounds(layout->ids[i]).origin;
+    }
+    CGError error = changePrimary(layout, NO);
+    if (error != kCGErrorSuccess || CGMainDisplayID() != target) {
+        fprintf(stderr, "setting virtual display %u primary failed: %d\n", target, error);
+        ws_virtual_restore_primary(layout);
+        return NULL;
+    }
+    return layout;
+}
+
+uint32_t ws_virtual_audio_display(void *token) {
+    const WSDisplayLayout *layout = token;
+    return CGDisplayIsActive(layout->main) ? layout->main : layout->target;
+}
+
+int ws_virtual_resize_primary(void *handle, void *token, uint32_t width, uint32_t height,
+                              uint32_t scale, uint32_t oldWidth, uint32_t oldHeight) {
+    WSDisplayLayout *layout = token;
+    BOOL restore = layout->main != layout->target && CGMainDisplayID() == layout->target &&
+        CGDisplayIsActive(layout->main);
+    // Some WindowServer versions do not publish the updated mode list while
+    // the virtual output is primary. Try that path first to avoid a layout
+    // change on systems that support it.
+    int result = ws_virtual_mode(handle, width, height, scale, oldWidth, oldHeight);
+    if (result || !restore) return result;
+    if (changePrimary(layout, YES) != kCGErrorSuccess) return 0;
+    result = ws_virtual_mode(handle, width, height, scale, oldWidth, oldHeight);
+    if (changePrimary(layout, NO) != kCGErrorSuccess || CGMainDisplayID() != layout->target) return -1;
+    return result;
 }

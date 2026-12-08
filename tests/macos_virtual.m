@@ -11,6 +11,10 @@ extern char **environ;
 extern void *ws_virtual_create(uint32_t serial, uint32_t *displayID);
 extern int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scale, uint32_t oldWidth, uint32_t oldHeight);
 extern int ws_virtual_current(void *handle, uint32_t geometry[4]);
+extern void *ws_virtual_make_primary(uint32_t display);
+extern void ws_virtual_restore_primary(void *token);
+extern int ws_virtual_resize_primary(void *handle, void *token, uint32_t width, uint32_t height,
+                                     uint32_t scale, uint32_t oldWidth, uint32_t oldHeight);
 extern void ws_virtual_destroy(void *handle);
 
 static BOOL active(CGDirectDisplayID id) {
@@ -21,8 +25,10 @@ static BOOL active(CGDirectDisplayID id) {
     return NO;
 }
 
-static BOOL check(void *handle, CGDirectDisplayID id, uint32_t width, uint32_t height, uint32_t scale, uint32_t oldWidth, uint32_t oldHeight) {
-    if (!ws_virtual_mode(handle, width, height, scale, oldWidth, oldHeight)) return NO;
+static BOOL check(void *handle, void *layout, CGDirectDisplayID id, uint32_t width, uint32_t height, uint32_t scale, uint32_t oldWidth, uint32_t oldHeight) {
+    int result = layout ? ws_virtual_resize_primary(handle, layout, width, height, scale, oldWidth, oldHeight) :
+        ws_virtual_mode(handle, width, height, scale, oldWidth, oldHeight);
+    if (result != 1) return NO;
     uint32_t actual[4];
     if (!ws_virtual_current(handle, actual) || actual[0] != width * scale ||
         actual[1] != height * scale || actual[2] != width || actual[3] != height) return NO;
@@ -62,10 +68,17 @@ int main(int argc, char **argv) {
         BOOL physical = before && model != 0x76697274;
         void *handle = ws_virtual_create(arc4random() | 1, &id);
         if (!handle) return 1;
-        BOOL ok = id != before && check(handle, id, 1327, 862, 2, 0, 0) &&
-            check(handle, id, 1032, 912, 2, 1327, 862) &&
-            check(handle, id, 1327, 862, 2, 1032, 912);
+        CGPoint oldOrigin = CGDisplayBounds(before).origin;
+        BOOL ok = id != before && check(handle, NULL, id, 1327, 862, 2, 0, 0);
+        void *layout = ok ? ws_virtual_make_primary(id) : NULL;
+        BOOL becamePrimary = layout && CGMainDisplayID() == id;
+        ok = becamePrimary && check(handle, layout, id, 1032, 912, 2, 1327, 862) &&
+            check(handle, layout, id, 1327, 862, 2, 1032, 912) && CGMainDisplayID() == id;
         BOOL kept = !physical || active(before);
+        if (layout) ws_virtual_restore_primary(layout);
+        BOOL restored = !physical || (CGMainDisplayID() == before &&
+            CGPointEqualToPoint(CGDisplayBounds(before).origin, oldOrigin));
+        printf("virtual_primary=%d original_primary_restored=%d\n", becamePrimary, restored);
         ws_virtual_destroy(handle);
         // The owning process can keep a stale Quartz display-list cache.
         BOOL released = NO;
@@ -75,6 +88,6 @@ int main(int argc, char **argv) {
         }
         printf("released=%d physical_preserved=%d previous=%u model=%x current=%u online=%d\n",
             released, kept, before, model, CGMainDisplayID(), CGDisplayIsOnline(id));
-        return !(ok && released && kept);
+        return !(ok && restored && released && kept);
     }
 }
