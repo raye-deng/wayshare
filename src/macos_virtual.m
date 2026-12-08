@@ -39,7 +39,9 @@ void *ws_virtual_create(uint32_t serial, uint32_t *displayID) {
         descriptor.name = @"Wayshare Virtual Display";
         descriptor.queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         descriptor.vendorID = 0x5753;
-        descriptor.productID = 1;
+        // Give a replacement a distinct product/serial pair so WindowServer
+        // does not treat it as the previous virtual output.
+        descriptor.productID = (serial >> 16) | 1;
         descriptor.serialNum = serial;
         if ([descriptor respondsToSelector:@selector(setSerialNumber:)]) descriptor.serialNumber = serial;
         descriptor.maxPixelsWide = 4096;

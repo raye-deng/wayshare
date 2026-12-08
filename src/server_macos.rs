@@ -206,16 +206,32 @@ unsafe impl Send for VirtualDisplay {}
 
 impl VirtualDisplay {
     fn new(mode: AppliedDisplay) -> Result<Self> {
+        match Self::create(mode) {
+            Ok(display) => Ok(display),
+            Err(error) => {
+                warn!(?mode, "retrying virtual display creation after WindowServer failure: {error:#}");
+                Self::create(mode).context("WindowServer could not activate a new virtual display after retry")
+            }
+        }
+    }
+
+    fn create(mode: AppliedDisplay) -> Result<Self> {
+        let start = Instant::now();
         let mut id = 0;
         // CoreGraphics gives this wrapper one retained reference.
         let handle = NonNull::new(unsafe { ws_virtual_create(rand::random::<u32>() | 1, &mut id) })
             .context("CoreGraphics could not create a virtual display")?;
+        let created = Instant::now();
         let mut display = Self { handle, id, mode, layout: None };
         display.apply_or_read_back(mode, (0, 0))?;
+        let activated = Instant::now();
         display.layout = Some(NonNull::new(unsafe { ws_virtual_make_primary(id) })
             .context("could not make the virtual display primary")?);
         let actual = display.mode;
-        info!(display_id = id, mode = ?actual, "created macOS virtual primary display");
+        info!(display_id = id, mode = ?actual,
+            create_ms = (created - start).as_millis(),
+            mode_ms = (activated - created).as_millis(),
+            primary_ms = activated.elapsed().as_millis(), "created macOS virtual primary display");
         Ok(display)
     }
 
@@ -291,6 +307,12 @@ fn validated_geometry(w: u32, h: u32, pw: u32, ph: u32) -> Result<AppliedDisplay
 }
 
 impl DisplayControl for VirtualModes {
+    fn unchanged_configuration(&self, session: SessionId, request: &DisplayRequest) -> Option<AppliedDisplay> {
+        let wanted = requested_geometry(request.displays.first()?.preferred()?).ok()?;
+        let (_, actual) = self.target(session)?;
+        (wanted == actual).then_some(actual)
+    }
+
     fn capture_target(&self, session: SessionId) -> Option<u32> {
         self.target(session).map(|(id, _)| id)
     }

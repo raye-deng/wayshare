@@ -70,6 +70,13 @@ pub trait DisplayControl: Send + Sync {
         session: SessionId,
         request: &crate::display::apple::DisplayRequest,
     ) -> Result<Option<AppliedDisplay>>;
+    /// The exact installed geometry when a request can be acknowledged without
+    /// interrupting the existing video stream.
+    fn unchanged_configuration(
+        &self, _session: SessionId, _request: &crate::display::apple::DisplayRequest,
+    ) -> Option<AppliedDisplay> {
+        None
+    }
     /// Native output for this authenticated session, if the backend creates one.
     fn capture_target(&self, _session: SessionId) -> Option<u32> {
         None

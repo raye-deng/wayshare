@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{Instrument, debug, info, warn};
 
 use super::Config;
 use super::clipboard::ClipboardSync;
@@ -69,7 +69,7 @@ pub async fn run(mut stream: TcpStream, cfg: Arc<Config>, id: SessionId) -> Resu
     let (rd, wr) = stream.into_split();
     let (tx, mut rx) = mpsc::channel(256);
     let keys: StreamKeys = Arc::default();
-    tokio::spawn(reader(rd, tx, keys.clone()));
+    tokio::spawn(reader(rd, tx, keys.clone()).in_current_span());
 
     let cursor: Box<dyn CursorSource> = blocking(|| (cfg.cursor_source)());
     let input: Box<dyn InputSink> = match &cfg.input {
@@ -410,6 +410,13 @@ impl Session {
                         );
                         self.dynamic_resolution =
                             req.displays.first().is_some_and(|d| d.dynamic_resolution());
+                        if self.media_active
+                            && let Some(applied) = self.cfg.display.as_ref()
+                                .and_then(|d| d.unchanged_configuration(self.id, &req))
+                        {
+                            info!(?applied, "acknowledging unchanged display without restarting media");
+                            return self.send_display_info(applied).await;
+                        }
                         // Like Apple's host: stop HP media, resize, then offer a new stream.
                         self.last_first_frame_mismatch = None;
                         self.stop_hp_for_display_change();
@@ -511,8 +518,16 @@ impl Session {
             debug!(len = text.len(), "sent ServerCutText");
         }
         if changed && (self.pending.is_some() || self.auto.is_some()) {
-            self.pending = None;
-            let rects = damage_rects(self.source.damage(), self.fb_size);
+            let damage = damage_rects(self.source.damage(), self.fb_size);
+            let mut rects = requested_damage(&damage, self.pending);
+            if !rects.is_empty() {
+                self.pending = None;
+            }
+            for rect in requested_damage(&damage, self.auto) {
+                if !rects.contains(&rect) {
+                    rects.push(rect);
+                }
+            }
             if !rects.is_empty() {
                 self.send_frame(&rects).await?;
             }
@@ -540,7 +555,12 @@ impl Session {
             .encoder
             .update_rects(self.source.frame(), &self.pf, self.encoding, rects)?;
         self.stats.encode += t0.elapsed();
+        let write_begin = std::time::Instant::now();
         self.out.send(&msg).await?;
+        let write_ms = write_begin.elapsed().as_millis();
+        if write_ms >= 100 && self.hp_offered && !self.media_active {
+            info!(write_ms, bytes = msg.len(), "bitmap write delayed before HP media");
+        }
         self.stats.updates += 1;
         self.stats.bytes += msg.len() as u64;
         self.stats.rects += rects.len() as u64;
@@ -648,11 +668,13 @@ impl Session {
         {
             self.send_display_info(applied).await?;
         }
+        let old_full = (0, 0, self.fb_size.0, self.fb_size.1);
+        let full = (0, 0, size.0, size.1);
         self.fb_size = size;
-        self.pending = Some((0, 0, size.0, size.1));
-        if self.auto.is_some() {
-            self.auto = Some((0, 0, size.0, size.1));
-        }
+        // Preserve a small subscription across resize (MOOR uses 1x1 before
+        // turning on the video stream). Only expand an actual full-view request.
+        self.auto = self.auto.and_then(|r| if r == old_full { Some(full) } else { intersect(r, full) });
+        self.pending = Some(self.auto.unwrap_or(full));
         Ok(())
     }
 
@@ -862,6 +884,7 @@ impl Session {
 async fn reader(mut rd: OwnedReadHalf, tx: Inbound, keys: StreamKeys) {
     loop {
         let msg = messages::read(&mut rd).await;
+        trace_media_arrival(&msg);
         let switch = matches!(
             msg,
             Ok(ClientMessage::SetEncryption {
@@ -910,10 +933,17 @@ async fn reader(mut rd: OwnedReadHalf, tx: Inbound, keys: StreamKeys) {
     });
     loop {
         let msg = messages::read(&mut plain_rd).await;
+        trace_media_arrival(&msg);
         let done = msg.is_err();
         if tx.send(msg).await.is_err() || done {
             return;
         }
+    }
+}
+
+fn trace_media_arrival(msg: &Result<ClientMessage>) {
+    if matches!(msg, Ok(ClientMessage::MediaStreamConfig(_))) {
+        info!("received HP media request on the control connection");
     }
 }
 
@@ -947,6 +977,21 @@ fn damage_rects(damage: Vec<Rect>, (fw, fh): (u16, u16)) -> Vec<Rect> {
     let x1 = clipped.iter().map(|r| r.0 + r.2).max().unwrap();
     let y1 = clipped.iter().map(|r| r.1 + r.3).max().unwrap();
     vec![(x0, y0, x1 - x0, y1 - y0)]
+}
+
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let (x, y) = (a.0.max(b.0), a.1.max(b.1));
+    let (right, bottom) = (
+        (a.0 + a.2).min(b.0 + b.2),
+        (a.1 + a.3).min(b.1 + b.3),
+    );
+    (right > x && bottom > y).then(|| (x, y, right - x, bottom - y))
+}
+
+fn requested_damage(damage: &[Rect], request: Option<Rect>) -> Vec<Rect> {
+    request.map_or_else(Vec::new, |request| {
+        damage.iter().filter_map(|rect| intersect(*rect, request)).collect()
+    })
 }
 
 fn clamp((x, y, w, h): Rect, (fw, fh): (u16, u16)) -> Rect {
@@ -2222,6 +2267,13 @@ mod tests {
         wait_until("hp stop", || log.has("hp stop")).await;
         drop(client);
         let _ = server.await.unwrap();
+    }
+
+    #[test]
+    fn hp_placeholder_subscription_does_not_send_the_virtual_desktop() {
+        assert_eq!(requested_damage(&[(0, 0, 3600, 2004)], Some((0, 0, 1, 1))), [(0, 0, 1, 1)]);
+        assert!(requested_damage(&[(5, 5, 10, 10)], Some((0, 0, 1, 1))).is_empty());
+        assert_eq!(requested_damage(&[(40, 20, 20, 20)], Some((50, 30, 20, 20))), [(50, 30, 10, 10)]);
     }
 
     #[test]
