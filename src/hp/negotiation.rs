@@ -11,6 +11,9 @@ use plist::{Dictionary, Value as Plist};
 
 use super::proto::{Writer, fields};
 
+const MODE_REMOTE_MIC: i64 = 4;
+#[cfg(any(target_os = "macos", test))]
+const MODE_CORE_DEVICE_VIDEO: i64 = 5;
 pub const MODE_VIDEO: i64 = 7;
 pub const MODE_AUDIO: i64 = 8;
 /// RTP payload type Apple's negotiator maps to HEVC (codec type 102).
@@ -351,7 +354,7 @@ impl MediaBlob {
     }
 }
 
-/// A client offer (one per stream: audio mode 8, video modes 7).
+/// A client offer for one audio or video stream.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Offer {
     pub call_id: Option<String>,
@@ -392,7 +395,7 @@ impl Offer {
     /// SSRC the viewer sends from (its RTCP for video, its RTP for audio).
     pub fn remote_ssrc(&self) -> Option<u32> {
         match self.mode {
-            MODE_AUDIO => self.blob.audio.as_ref().map(|a| a.rtp_ssrc),
+            MODE_AUDIO | MODE_REMOTE_MIC => self.blob.audio.as_ref().map(|a| a.rtp_ssrc),
             _ => self.blob.screen.as_ref().map(|s| s.rtp_ssrc),
         }
     }
@@ -420,6 +423,31 @@ pub struct Answer {
 
 /// Builds an answer shaped like the one Apple's own negotiator produces for `offer`.
 pub fn answer(offer: &Offer, params: &AnswerParams) -> Result<Answer> {
+    answer_with_mode(offer, params, offer.mode)
+}
+
+/// The macOS backend sends a single HEVC Main picture and no audio. MOOR's
+/// Internet profile offers CoreDevice video and may send a RemoteMic offer
+/// in the mandatory audio field when audio reception is disabled.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn answer_macos_video(offer: &Offer, params: &AnswerParams) -> Result<Answer> {
+    anyhow::ensure!(matches!(offer.mode, MODE_CORE_DEVICE_VIDEO | MODE_VIDEO),
+        "unsupported macOS video negotiator mode {}", offer.mode);
+    let mut video = offer.clone();
+    let screen = video.blob.screen.as_mut().context("video offer has no screenSettings")?;
+    screen.tiles_per_frame = Some(1);
+    screen.ltrp_enabled = Some(false);
+    answer_with_mode(&video, params, MODE_VIDEO)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn answer_macos_audio(offer: &Offer, params: &AnswerParams) -> Result<Answer> {
+    anyhow::ensure!(matches!(offer.mode, MODE_REMOTE_MIC | MODE_AUDIO),
+        "unsupported macOS audio negotiator mode {}", offer.mode);
+    answer_with_mode(offer, params, MODE_AUDIO)
+}
+
+fn answer_with_mode(offer: &Offer, params: &AnswerParams, mode: i64) -> Result<Answer> {
     let o = &offer.blob;
     let mut blob = MediaBlob {
         allow_dynamic_max_bitrate: Some(true),
@@ -432,7 +460,7 @@ pub fn answer(offer: &Offer, params: &AnswerParams) -> Result<Answer> {
         media_control_info_version: Some(0),
         ..Default::default()
     };
-    let (payload_type, tiles) = match offer.mode {
+    let (payload_type, tiles) = match mode {
         MODE_VIDEO => {
             let s = o
                 .screen
@@ -555,6 +583,43 @@ mod tests {
         }
         let ci = CallInfo::parse(&Offer::parse(OFFER7).unwrap().remote.encode()).unwrap();
         assert_eq!(ci.framework_version, "2235.63.5.2");
+    }
+
+    #[test]
+    fn macos_accepts_core_device_video_as_one_hevc_picture() {
+        let mut o = Offer::parse(OFFER7).unwrap();
+        o.mode = MODE_CORE_DEVICE_VIDEO;
+        o.blob.screen.as_mut().unwrap().pixel_formats = Some(3);
+        let params = AnswerParams { ssrc: 42, local: None, stream_size: (1280, 720) };
+        let a = answer_macos_video(&o, &params).unwrap();
+        assert_eq!((a.payload_type, a.tiles), (PAYLOAD_HEVC as u8, 1));
+        assert_eq!(a.remote_ssrc, o.remote_ssrc().unwrap());
+        let video = MediaBlob::parse(&sample_blob(&a.bytes)).unwrap().screen.unwrap();
+        assert_eq!((video.custom_width, video.custom_height), (Some(1280), Some(720)));
+        assert_eq!(video.tiles_per_frame, Some(1));
+        assert_eq!(video.ltrp_enabled, Some(false));
+        assert_eq!(video.pixel_formats, Some(3));
+        assert!(answer(&o, &params).is_err());
+        o.mode = 99;
+        assert!(answer_macos_video(&o, &params).is_err());
+    }
+
+    #[test]
+    fn macos_accepts_remote_mic_offer_in_audio_field() {
+        let o = Offer {
+            call_id: None,
+            mode: MODE_REMOTE_MIC,
+            remote: CallInfo::default(),
+            blob: MediaBlob {
+                audio: Some(AudioSettings { rtp_ssrc: 123, ..Default::default() }),
+                ..Default::default()
+            },
+        };
+        let params = AnswerParams { ssrc: 42, local: None, stream_size: (1280, 720) };
+        let a = answer_macos_audio(&o, &params).unwrap();
+        assert_eq!(a.remote_ssrc, 123);
+        assert_eq!(MediaBlob::parse(&sample_blob(&a.bytes)).unwrap().audio.unwrap().rtp_ssrc, 42);
+        assert!(answer_macos_video(&o, &params).is_err());
     }
 
     #[test]

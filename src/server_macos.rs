@@ -269,20 +269,18 @@ impl HpBackend for MacHp {
     fn configure(&self, owner: SessionId, peer: SocketAddr, config: MediaStreamConfig) -> Result<Option<MediaAnswer>> {
         let mut slot = self.slot.lock().unwrap();
         ensure!(!slot.as_ref().is_some_and(|s| s.owner != owner && s.running()), "media is in use");
-        let mut video = Offer::parse(&config.video1.offer)?;
-        let screen = video.blob.screen.as_mut().context("missing screen settings")?;
-        // The macOS encoder emits one picture. Do not advertise Android/Linux tile formats.
-        screen.tiles_per_frame = Some(1);
-        screen.ltrp_enabled = Some(false);
-        let audio = Offer::parse(&config.audio.offer)?;
+        let video_offer = Offer::parse(&config.video1.offer).context("video media offer")?;
+        let audio_offer = Offer::parse(&config.audio.offer).context("audio media offer")?;
         let (w, h) = self.display.extent;
         let params = |ssrc| AnswerParams { ssrc, local: None, stream_size: (w.into(), h.into()) };
-        let video = negotiation::answer(&video, &params(rand::random()))?;
-        let audio = negotiation::answer(&audio, &params(rand::random()))?;
+        let video = negotiation::answer_macos_video(&video_offer, &params(rand::random()))?;
+        let audio = negotiation::answer_macos_audio(&audio_offer, &params(rand::random()))?;
         slot.take();
         let socket = UdpSocket::bind(self.bind).context("binding High Performance UDP port")?;
         socket.connect(SocketAddr::new(canonical_ip(peer.ip()), self.bind.port()))?;
         socket.set_nonblocking(true)?;
+        info!(video_mode = video_offer.mode, audio_mode = audio_offer.mode,
+            udp_port = self.bind.port(), "negotiated macOS High Performance video");
         let (start, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (start_worker, stop_worker) = (start.clone(), stop.clone());
         let tx_key = config.video1.key_server_to_viewer;
