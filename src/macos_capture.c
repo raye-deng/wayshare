@@ -21,9 +21,13 @@ void ws_display_size(uint32_t display, uint32_t *w, uint32_t *h) {
     *h = (uint32_t)CGDisplayPixelsHigh(display);
 }
 
-static int draw(uint32_t display, uint8_t *bytes, size_t stride, size_t w, size_t h) {
+static int draw(uint32_t display, uint8_t *bytes, size_t stride, size_t w, size_t h, int exact) {
     CGImageRef image = CGDisplayCreateImage(display);
     if (!image) return 0;
+    if (exact && (CGImageGetWidth(image) != w || CGImageGetHeight(image) != h)) {
+        CGImageRelease(image);
+        return 0;
+    }
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     CGContextRef cg = CGBitmapContextCreate(bytes, w, h, 8, stride, space,
         kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
@@ -37,8 +41,8 @@ static int draw(uint32_t display, uint8_t *bytes, size_t stride, size_t w, size_
     return cg != NULL;
 }
 
-int ws_capture(uint32_t display, uint32_t *pixels, size_t width, size_t height) {
-    return draw(display, (uint8_t *)pixels, width * 4, width, height);
+int ws_capture(uint32_t display, uint32_t *pixels, size_t width, size_t height, int exact) {
+    return draw(display, (uint8_t *)pixels, width * 4, width, height, exact);
 }
 
 static void output(void *unused, void *src, OSStatus status,
@@ -122,7 +126,7 @@ int ws_encode(Encoder *e, uint32_t display, int refresh, encoded_fn send, void *
     if (CVPixelBufferLockBaseAddress(e->pixel, 0)) return 0;
     int ok = draw(display, CVPixelBufferGetBaseAddress(e->pixel),
         CVPixelBufferGetBytesPerRow(e->pixel), CVPixelBufferGetWidth(e->pixel),
-        CVPixelBufferGetHeight(e->pixel));
+        CVPixelBufferGetHeight(e->pixel), 1);
     CVPixelBufferUnlockBaseAddress(e->pixel, 0);
     if (!ok) return 0;
     const void *keys[] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
@@ -146,6 +150,7 @@ void ws_scroll(int32_t x, int32_t y) {
     if (x || y) post(CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, y, x));
 }
 void ws_pointer(uint32_t display, double x, double y, uint8_t old, uint8_t buttons) {
+    if (!CGDisplayIsActive(display)) return;
     CGRect bounds = CGDisplayBounds(display);
     CGPoint p = CGPointMake(bounds.origin.x + x * bounds.size.width, bounds.origin.y + y * bounds.size.height);
     const CGMouseButton mouse[] = {kCGMouseButtonLeft, kCGMouseButtonCenter, kCGMouseButtonRight};

@@ -15,8 +15,10 @@ pub trait FrameSource: Send {
     /// Advance to the next frame. Returns false if nothing changed.
     fn advance(&mut self) -> bool;
     fn frame(&self) -> &Frame;
-    /// Resizes an in-memory mirror rather than a physical/compositor output.
-    fn set_mirrored_extent(&mut self, _width: u16, _height: u16) -> bool {
+    /// Switches the capture source to a session-owned native display.
+    fn set_capture_target(&mut self, _id: u32) {}
+    /// Resizes the capture buffer after a session-owned output changes size.
+    fn set_capture_extent(&mut self, _width: u16, _height: u16) -> bool {
         false
     }
     /// Regions changed by the last `advance` that returned true, as (x, y, w, h).

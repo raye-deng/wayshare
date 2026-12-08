@@ -39,6 +39,8 @@ pub trait InputSink: Send {
     fn scroll(&mut self, ev: &ScrollEvent) -> Result<()>;
     /// Pointer coordinate space; call when the framebuffer is resized.
     fn set_extent(&mut self, width: u32, height: u32);
+    /// Maps absolute pointer coordinates into this session's native display.
+    fn set_capture_target(&mut self, _id: u32) {}
     /// Client msg 26. Unknown sources are ignored.
     fn set_input_source(&mut self, id: &str) -> Result<()>;
     /// Lift every held key and button (disconnect, loss of control).

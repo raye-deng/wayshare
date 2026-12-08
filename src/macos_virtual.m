@@ -1,0 +1,106 @@
+// Runtime interface to the private CoreGraphics display classes. No private
+// symbols are linked, so non-HP operation can still work if they are absent.
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+
+@interface WSVirtualDescriptor : NSObject
+@property unsigned int vendorID, productID, serialNum, serialNumber;
+@property unsigned int maxPixelsWide, maxPixelsHigh;
+@property CGSize sizeInMillimeters;
+@property CGPoint whitePoint, redPrimary, greenPrimary, bluePrimary;
+@property(copy) NSString *name;
+@property(strong) dispatch_queue_t queue;
+@end
+
+@interface WSVirtualMode : NSObject
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)rate;
+@end
+
+@interface WSVirtualSettings : NSObject
+@property unsigned int hiDPI;
+@property(strong) NSArray *modes;
+@end
+
+@interface WSVirtualDisplay : NSObject
+- (instancetype)initWithDescriptor:(WSVirtualDescriptor *)descriptor;
+@property(readonly) CGDirectDisplayID displayID;
+- (BOOL)applySettings:(WSVirtualSettings *)settings;
+@end
+
+void *ws_virtual_create(uint32_t serial, uint32_t *displayID) {
+    @autoreleasepool {
+        WSVirtualDescriptor *descriptor = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
+        Class displayClass = NSClassFromString(@"CGVirtualDisplay");
+        if (!descriptor || ![displayClass instancesRespondToSelector:@selector(initWithDescriptor:)] ||
+            ![displayClass instancesRespondToSelector:@selector(applySettings:)] ||
+            ![displayClass instancesRespondToSelector:@selector(displayID)]) return NULL;
+        descriptor.name = @"Wayshare Virtual Display";
+        descriptor.queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        descriptor.vendorID = 0x5753;
+        descriptor.productID = 1;
+        descriptor.serialNum = serial;
+        if ([descriptor respondsToSelector:@selector(setSerialNumber:)]) descriptor.serialNumber = serial;
+        descriptor.maxPixelsWide = 4096;
+        descriptor.maxPixelsHigh = 4096;
+        descriptor.sizeInMillimeters = CGSizeMake(430, 270);
+        descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
+        descriptor.redPrimary = CGPointMake(0.64, 0.33);
+        descriptor.greenPrimary = CGPointMake(0.30, 0.60);
+        descriptor.bluePrimary = CGPointMake(0.15, 0.06);
+        WSVirtualDisplay *display = [[displayClass alloc] initWithDescriptor:descriptor];
+        *displayID = display.displayID;
+        return *displayID ? (__bridge_retained void *)display : NULL;
+    }
+}
+
+static BOOL matches(CGDisplayModeRef mode, uint32_t width, uint32_t height, uint32_t scale) {
+    return mode && CGDisplayModeGetWidth(mode) == width &&
+        CGDisplayModeGetHeight(mode) == height &&
+        CGDisplayModeGetPixelWidth(mode) == width * scale &&
+        CGDisplayModeGetPixelHeight(mode) == height * scale;
+}
+
+int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scale) {
+    @autoreleasepool {
+        WSVirtualDisplay *display = (__bridge WSVirtualDisplay *)handle;
+        WSVirtualSettings *settings = [NSClassFromString(@"CGVirtualDisplaySettings") new];
+        Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
+        if (![settings respondsToSelector:@selector(setHiDPI:)] ||
+            ![settings respondsToSelector:@selector(setModes:)] ||
+            ![modeClass instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:)]) return 0;
+        WSVirtualMode *mode = [[modeClass alloc] initWithWidth:width height:height refreshRate:60.0];
+        if (!mode) return 0;
+        settings.hiDPI = scale == 2;
+        settings.modes = @[mode];
+        if (![display applySettings:settings]) return 0;
+
+        CGDirectDisplayID id = display.displayID;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            CGDisplayModeRef current = CGDisplayCopyDisplayMode(id);
+            BOOL selected = matches(current, width, height, scale);
+            if (current) CGDisplayModeRelease(current);
+            if (selected && CGDisplayIsActive(id) && !CGDisplayIsInMirrorSet(id)) return 1;
+            if (!selected) {
+                CFArrayRef modes = CGDisplayCopyAllDisplayModes(id, NULL);
+                if (modes) {
+                    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+                        CGDisplayModeRef candidate = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+                        if (matches(candidate, width, height, scale)) {
+                            CGDisplaySetDisplayMode(id, candidate, NULL);
+                            break;
+                        }
+                    }
+                    CFRelease(modes);
+                }
+            }
+            [NSThread sleepForTimeInterval:0.025];
+        }
+        return 0;
+    }
+}
+
+void ws_virtual_destroy(void *handle) {
+    @autoreleasepool {
+        (void)CFBridgingRelease(handle);
+    }
+}

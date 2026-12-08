@@ -70,6 +70,10 @@ pub trait DisplayControl: Send + Sync {
         session: SessionId,
         request: &crate::display::apple::DisplayRequest,
     ) -> Result<Option<AppliedDisplay>>;
+    /// Native output for this authenticated session, if the backend creates one.
+    fn capture_target(&self, _session: SessionId) -> Option<u32> {
+        None
+    }
     /// Fits a pixel size at the output's current scale. Shares ownership with RFB.
     fn configure_size(
         &self,

@@ -350,16 +350,17 @@ async fn run(s: Settings) -> Result<()> {
         // MOOR waits for the encrypted RFB record layer before starting media.
         cfg.stream_encryption = true;
         let display = wayshare::server_macos::Display::primary()?;
-        cfg.frame_source = display.capture_factory();
+        let virtual_output = s.hp.enabled && s.dev.hp_stub_dir.is_none();
+        cfg.frame_source = display.capture_factory(virtual_output);
         cfg.cursor_source = wayshare::server_macos::cursor_factory();
         if s.input.enabled {
             cfg.input = Some(display.input_factory()?);
         }
-        if s.hp.enabled && s.dev.hp_stub_dir.is_none() {
-            let modes = Arc::new(wayshare::server_macos::MirrorModes::default());
+        if virtual_output {
+            let modes = Arc::new(wayshare::server_macos::VirtualModes::new(display));
             cfg.display = Some(modes.clone());
             cfg.hp = Some(Arc::new(wayshare::server_macos::MacHp::new(
-                display, modes, s.listen.ip(), s.hp.port, s.hp.bitrate, s.hp.audio,
+                modes, s.listen.ip(), s.hp.port, s.hp.bitrate, s.hp.audio,
             )?));
         }
     }

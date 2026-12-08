@@ -38,9 +38,12 @@ unsafe extern "C" {
     fn ws_macos_arrow(pixels: *mut u32, count: usize, geometry: *mut u16) -> c_int;
     fn ws_screen_allowed() -> c_int;
     fn ws_input_allowed() -> c_int;
+    fn ws_virtual_create(serial: u32, id: *mut u32) -> *mut c_void;
+    fn ws_virtual_mode(handle: *mut c_void, width: u32, height: u32, scale: u32) -> c_int;
+    fn ws_virtual_destroy(handle: *mut c_void);
     fn ws_display() -> u32;
     fn ws_display_size(display: u32, width: *mut u32, height: *mut u32);
-    fn ws_capture(display: u32, pixels: *mut u32, width: usize, height: usize) -> c_int;
+    fn ws_capture(display: u32, pixels: *mut u32, width: usize, height: usize, exact: c_int) -> c_int;
     fn ws_encoder_new(w: c_int, h: c_int, bitrate: c_int) -> *mut c_void;
     fn ws_encoder_free(encoder: *mut c_void);
     fn ws_encode(
@@ -77,11 +80,12 @@ impl Display {
         Ok(Self { id, extent: (dim(w), dim(h)) })
     }
 
-    pub fn capture_factory(self) -> FrameSourceFactory {
+    pub fn capture_factory(self, virtual_only: bool) -> FrameSourceFactory {
         Arc::new(move || {
             let (width, height) = self.extent;
             let mut source = Capture {
-                display: self,
+                display: if virtual_only { Display { id: 0, ..self } } else { self },
+                exact: virtual_only,
                 frame: Frame { width, height, pixels: vec![0; usize::from(width) * usize::from(height)] },
                 last: Instant::now() - PERIOD,
             };
@@ -127,12 +131,14 @@ impl CursorSource for MacArrow {
 
 struct Capture {
     display: Display,
+    exact: bool,
     frame: Frame,
     last: Instant,
 }
 
 impl Capture {
     fn capture(&mut self) -> bool {
+        if self.display.id == 0 { return false; }
         // The pixel vector is width * height; C only accesses it synchronously.
         unsafe {
             ws_capture(
@@ -140,6 +146,7 @@ impl Capture {
                 self.frame.pixels.as_mut_ptr(),
                 self.frame.width.into(),
                 self.frame.height.into(),
+                self.exact.into(),
             ) != 0
         }
     }
@@ -154,7 +161,12 @@ impl FrameSource for Capture {
     }
     fn frame(&self) -> &Frame { &self.frame }
 
-    fn set_mirrored_extent(&mut self, width: u16, height: u16) -> bool {
+    fn set_capture_target(&mut self, id: u32) {
+        self.display.id = id;
+        self.last = Instant::now() - PERIOD;
+    }
+
+    fn set_capture_extent(&mut self, width: u16, height: u16) -> bool {
         if self.size() != (width, height) {
             self.frame = Frame { width, height, pixels: vec![0; usize::from(width) * usize::from(height)] };
             self.last = Instant::now() - PERIOD;
@@ -163,9 +175,61 @@ impl FrameSource for Capture {
     }
 }
 
-/// Per-session geometry for the scaled mirror. The host display mode never changes.
-#[derive(Default)]
-pub struct MirrorModes(Mutex<HashMap<SessionId, AppliedDisplay>>);
+struct VirtualDisplay {
+    handle: NonNull<c_void>,
+    id: u32,
+    mode: AppliedDisplay,
+}
+
+// CoreGraphics operations use the display's dispatch queue. Rust serializes
+// mode changes and destruction through VirtualModes' mutex.
+unsafe impl Send for VirtualDisplay {}
+
+impl VirtualDisplay {
+    fn new(mode: AppliedDisplay) -> Result<Self> {
+        let mut id = 0;
+        // CoreGraphics gives this wrapper one retained reference.
+        let handle = NonNull::new(unsafe { ws_virtual_create(rand::random::<u32>() | 1, &mut id) })
+            .context("CoreGraphics could not create a virtual display")?;
+        let mut display = Self { handle, id, mode };
+        display.apply(mode)?;
+        info!(display_id = id, ?mode, "created independent macOS virtual display");
+        Ok(display)
+    }
+
+    fn apply(&mut self, mode: AppliedDisplay) -> Result<()> {
+        ensure!(unsafe {
+            ws_virtual_mode(self.handle.as_ptr(), mode.points.0.into(), mode.points.1.into(), mode.scale as u32)
+        } != 0, "macOS did not activate the requested virtual display mode");
+        self.mode = mode;
+        Ok(())
+    }
+}
+
+impl Drop for VirtualDisplay {
+    fn drop(&mut self) {
+        unsafe { ws_virtual_destroy(self.handle.as_ptr()) };
+        info!(display_id = self.id, "released macOS virtual display");
+    }
+}
+
+pub struct VirtualModes {
+    initial: AppliedDisplay,
+    sessions: Mutex<HashMap<SessionId, VirtualDisplay>>,
+}
+
+impl VirtualModes {
+    pub fn new(primary: Display) -> Self {
+        Self {
+            initial: AppliedDisplay { pixels: primary.extent, points: primary.extent, scale: 1.0 },
+            sessions: Mutex::default(),
+        }
+    }
+
+    fn target(&self, session: SessionId) -> Option<(u32, AppliedDisplay)> {
+        self.sessions.lock().unwrap().get(&session).map(|d| (d.id, d.mode))
+    }
+}
 
 fn requested_geometry(mode: &RequestedMode) -> Result<AppliedDisplay> {
     let (w, h) = (mode.pixel_width, mode.pixel_height);
@@ -173,23 +237,43 @@ fn requested_geometry(mode: &RequestedMode) -> Result<AppliedDisplay> {
     // Bound allocation/encoder dimensions before converting to signed wire rectangles.
     ensure!((2..=4096).contains(&w) && (2..=4096).contains(&h)
         && w * h <= 4096 * 2160 && w.is_multiple_of(2) && h.is_multiple_of(2),
-        "mirror dimensions are outside the supported HEVC range");
-    ensure!((1..=w).contains(&pw) && (1..=h).contains(&ph),
-        "invalid mirror logical dimensions");
+        "virtual display dimensions are outside the supported HEVC range");
+    ensure!((1..=w).contains(&pw) && (1..=h).contains(&ph)
+        && ((w == pw && h == ph) || (w == 2 * pw && h == 2 * ph)),
+        "virtual display requires an exact 1x or 2x mode");
     Ok(AppliedDisplay { pixels: (w as u16, h as u16), points: (pw as u16, ph as u16), scale: mode.scale() })
 }
 
-impl DisplayControl for MirrorModes {
+impl DisplayControl for VirtualModes {
+    fn session_started(&self, session: SessionId) -> Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.insert(session, VirtualDisplay::new(self.initial)?);
+        Ok(())
+    }
+
+    fn capture_target(&self, session: SessionId) -> Option<u32> {
+        self.target(session).map(|(id, _)| id)
+    }
+
     fn configure(&self, session: SessionId, request: &DisplayRequest) -> Result<Option<AppliedDisplay>> {
         let mode = request.displays.first().and_then(|display| display.preferred())
-            .context("no preferred mirror display mode")?;
+            .context("no preferred virtual display mode")?;
         let applied = requested_geometry(mode)?;
-        self.0.lock().unwrap().insert(session, applied);
+        let mut sessions = self.sessions.lock().unwrap();
+        let display = sessions.get_mut(&session).context("no session virtual display")?;
+        let previous = display.mode;
+        if previous != applied && let Err(error) = display.apply(applied) {
+            if display.apply(previous).is_err() {
+                sessions.remove(&session);
+                warn!(session, "virtual display could not restore its previous mode");
+            }
+            return Err(error);
+        }
         Ok(Some(applied))
     }
 
     fn restore(&self, session: SessionId) -> Result<()> {
-        self.0.lock().unwrap().remove(&session);
+        self.sessions.lock().unwrap().remove(&session);
         Ok(())
     }
 }
@@ -245,6 +329,7 @@ impl InputSink for Input {
         Ok(())
     }
     fn set_extent(&mut self, width: u32, height: u32) { self.width = width; self.height = height; }
+    fn set_capture_target(&mut self, id: u32) { self.display.id = id; }
     fn set_input_source(&mut self, _id: &str) -> Result<()> { Ok(()) }
     fn release_all(&mut self) -> Result<()> {
         for code in std::mem::take(&mut self.keys) {
@@ -288,8 +373,7 @@ impl Drop for Encoder {
 }
 
 pub struct MacHp {
-    display: Display,
-    modes: Arc<MirrorModes>,
+    modes: Arc<VirtualModes>,
     audio: bool,
     bind: SocketAddr,
     bitrate: i32,
@@ -317,11 +401,11 @@ impl Drop for Media {
 }
 
 impl MacHp {
-    pub fn new(display: Display, modes: Arc<MirrorModes>, ip: IpAddr, port: u16, bitrate: Option<u64>, audio: bool) -> Result<Self> {
+    pub fn new(modes: Arc<VirtualModes>, ip: IpAddr, port: u16, bitrate: Option<u64>, audio: bool) -> Result<Self> {
         ensure!(port != 0 && port < 65534, "invalid HP port");
         let bitrate = bitrate.unwrap_or(4_000_000).clamp(200_000, 25_000_000) as i32;
         Encoder::new(display.extent, bitrate)?;
-        Ok(Self { display, modes, audio, bind: SocketAddr::new(ip, port), bitrate, slot: Mutex::new(None) })
+        Ok(Self { modes, audio, bind: SocketAddr::new(ip, port), bitrate, slot: Mutex::new(None) })
     }
 }
 
@@ -342,9 +426,7 @@ impl HpBackend for MacHp {
         ensure!(!slot.as_ref().is_some_and(|s| s.owner != owner && s.running()), "media is in use");
         let video_offer = Offer::parse(&config.video1.offer).context("video media offer")?;
         let audio_offer = Offer::parse(&config.audio.offer).context("audio media offer")?;
-        let applied = self.modes.0.lock().unwrap().get(&owner).copied().unwrap_or(AppliedDisplay {
-            pixels: self.display.extent, points: self.display.extent, scale: 1.0,
-        });
+        let (id, applied) = self.modes.target(owner).context("no active virtual display for HEVC")?;
         let (w, h) = applied.pixels;
         let params = |ssrc| AnswerParams { ssrc, local: None, stream_size: (w.into(), h.into()) };
         let video = negotiation::answer_macos_video(&video_offer, &params(rand::random()))?;
@@ -353,13 +435,13 @@ impl HpBackend for MacHp {
         let socket = UdpSocket::bind(self.bind).context("binding High Performance UDP port")?;
         socket.connect(SocketAddr::new(canonical_ip(peer.ip()), self.bind.port()))?;
         socket.set_nonblocking(true)?;
-        info!(video_mode = video_offer.mode, audio_mode = audio_offer.mode,
+        info!(display_id = id, video_mode = video_offer.mode, audio_mode = audio_offer.mode,
             udp_port = self.bind.port(), "negotiated macOS High Performance video");
         let (start, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (start_worker, stop_worker) = (start.clone(), stop.clone());
         let tx_key = config.video1.key_server_to_viewer;
         let rx_key = config.video1.key_viewer_to_server;
-        let display = Display { extent: applied.pixels, ..self.display };
+        let display = Display { id, extent: applied.pixels };
         let (bitrate, answer) = (self.bitrate, video.clone());
         let handle = thread::Builder::new().name("macos-hp".into()).spawn(move || {
             while !start_worker.load(Ordering::Relaxed) {
@@ -373,7 +455,9 @@ impl HpBackend for MacHp {
         let audio_worker = if self.audio && audio_offer.mode == negotiation::MODE_AUDIO {
             let port = self.bind.port() + 2;
             let audio_params = AudioParams {
-                display: self.display.id,
+                // In a headless session, WindowServer may replace its synthetic
+                // primary when the virtual display comes online.
+                display: unsafe { ws_display() },
                 local: SocketAddr::new(self.bind.ip(), port),
                 peer: SocketAddr::new(canonical_ip(peer.ip()), port),
                 ssrc: audio.ssrc,

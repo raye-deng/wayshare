@@ -115,6 +115,10 @@ pub async fn run(mut stream: TcpStream, cfg: Arc<Config>, id: SessionId) -> Resu
 
     if let Some(display) = &s.cfg.display {
         blocking(|| display.session_started(id)).context("preparing session displays")?;
+        if let Some(target) = display.capture_target(id) {
+            s.source.set_capture_target(target);
+            s.input.set_capture_target(target);
+        }
     }
 
     let mut tick = tokio::time::interval(FRAME_INTERVAL);
@@ -410,8 +414,13 @@ impl Session {
                         self.last_first_frame_mismatch = None;
                         self.stop_hp_for_display_change();
                         if let Some(display) = self.cfg.display.clone() {
+                            let previous_target = display.capture_target(self.id);
                             match blocking(|| display.configure(self.id, &req)) {
                                 Ok(Some(applied)) => {
+                                    if let Some(target) = display.capture_target(self.id) {
+                                        self.source.set_capture_target(target);
+                                        self.input.set_capture_target(target);
+                                    }
                                     self.display_scale = applied.scale;
                                     info!(
                                         ?applied,
@@ -421,7 +430,12 @@ impl Session {
                                     resized = Some(applied);
                                 }
                                 Ok(None) => {}
-                                Err(e) => warn!("display resize failed: {e:#}"),
+                                Err(e) => {
+                                    if previous_target.is_some() && display.capture_target(self.id).is_none() {
+                                        return Err(e.context("session display lost during resize"));
+                                    }
+                                    warn!("display resize failed: {e:#}");
+                                }
                             }
                         }
                     }
@@ -435,7 +449,7 @@ impl Session {
                 match resized {
                     Some(applied) if applied.pixels != self.fb_size => {
                         self.display_applied = Some(applied);
-                        if self.source.set_mirrored_extent(applied.pixels.0, applied.pixels.1) {
+                        if self.source.set_capture_extent(applied.pixels.0, applied.pixels.1) {
                             self.sync_size().await?;
                         }
                     }
@@ -1625,14 +1639,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn mirror_announces_requested_size_before_starting_hp() {
+    async fn session_output_announces_requested_size_before_starting_hp() {
         use crate::source::{Frame, FrameSource};
-        struct Mirror(Frame);
-        impl FrameSource for Mirror {
+        struct SessionCapture(Frame);
+        impl FrameSource for SessionCapture {
             fn size(&self) -> (u16, u16) { (self.0.width, self.0.height) }
             fn advance(&mut self) -> bool { false }
             fn frame(&self) -> &Frame { &self.0 }
-            fn set_mirrored_extent(&mut self, width: u16, height: u16) -> bool {
+            fn set_capture_extent(&mut self, width: u16, height: u16) -> bool {
                 self.0.width = width;
                 self.0.height = height;
                 self.0.pixels.resize(usize::from(width) * usize::from(height), 0);
@@ -1641,7 +1655,7 @@ mod tests {
         }
         let mut cfg = test_config();
         cfg.display = Some(Arc::new(ResizingDisplay));
-        cfg.frame_source = Arc::new(|| Ok(Box::new(Mirror(Frame {
+        cfg.frame_source = Arc::new(|| Ok(Box::new(SessionCapture(Frame {
             width: 64, height: 48, pixels: vec![0; 64 * 48],
         }))));
         cfg.hp = Some(Arc::new(ActiveHp::new(Arc::default())));
