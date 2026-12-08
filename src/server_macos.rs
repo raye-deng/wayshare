@@ -330,7 +330,7 @@ impl HpBackend for MacHp {
         MediaPorts {
             flags: 0,
             audio_port: if self.audio { self.bind.port() + 2 } else { 0 },
-            audio_flags: u16::from(self.audio),
+            audio_flags: u32::from(self.audio),
             video1_port: self.bind.port(), video1_flags: 1, video2_port: 0, video2_flags: 0,
         }
     }
