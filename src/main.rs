@@ -13,6 +13,9 @@ use wayshare::rfb::media::StubHpBackend;
 use wayshare::rfb::srp::{self, VerifierRecord};
 use wayshare::rfb::{self, AuthConfig, Config};
 
+#[cfg(target_os = "macos")]
+mod macos_setup;
+
 #[derive(Parser)]
 #[command(
     version,
@@ -180,6 +183,10 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if macos_setup::opened_for_setup() {
+        return macos_setup::run();
+    }
     let cli = Cli::parse();
     // The interactive commands print their own output; server logs would clutter it.
     let default_level = if cli.command.is_some() {
