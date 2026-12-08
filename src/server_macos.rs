@@ -341,6 +341,9 @@ impl Stream {
         let mut frame = Vec::new();
         let offset = rand::random();
         let (mut packets, mut octets) = (0u32, 0u32);
+        let mut reported_reception = false;
+        let mut reported_keyframe = false;
+        let mut reported_keyframe_request = false;
         while !stop.load(Ordering::Relaxed) {
             let tick = Instant::now();
             let mut refresh = packets == 0;
@@ -358,7 +361,23 @@ impl Stream {
                 if let Ok(events) = rtcp::parse(&packet) {
                     if feedback.is_none() { info!("first authenticated RTCP feedback for macOS video"); }
                     feedback = Some(tick);
-                    refresh |= events.iter().any(|e| matches!(e, RtcpEvent::KeyframeRequest { .. }))
+                    let requested = events.iter().any(|e| matches!(e, RtcpEvent::KeyframeRequest { .. }));
+                    if requested && !reported_keyframe_request {
+                        info!(ssrc = self.answer.ssrc, "viewer requested a macOS video refresh");
+                        reported_keyframe_request = true;
+                    }
+                    if !reported_reception {
+                        let report = events.iter().filter_map(|event| match event {
+                            RtcpEvent::ReceiverReport { blocks, .. } | RtcpEvent::SenderReport { blocks, .. } => Some(blocks),
+                            _ => None,
+                        }).flatten().find(|block| block.ssrc == self.answer.ssrc);
+                        if let Some(block) = report {
+                            info!(ssrc = block.ssrc, highest_sequence = block.highest_seq,
+                                fraction_lost = block.fraction_lost, "viewer acknowledged macOS video RTP");
+                            reported_reception = true;
+                        }
+                    }
+                    refresh |= requested
                         && last_refresh.is_none_or(|last| last.elapsed() >= Duration::from_millis(500));
                 }
             }
@@ -367,12 +386,22 @@ impl Stream {
             if refresh { last_refresh = Some(tick); }
             encoder.frame(self.display.id, refresh, &mut frame)?;
             let timestamp = rtp_timestamp(start.elapsed(), offset);
+            let before = packets;
             packetizer.packetize_each(&[Some(&frame)], timestamp, |mut packet| {
                 if tx.protect_rtp(&mut packet).is_ok() && self.socket.send(&packet).is_ok() {
                     packets = packets.wrapping_add(1);
                     octets = octets.wrapping_add(packet.len() as u32);
                 }
             });
+            if !reported_keyframe && before != packets {
+                let types: Vec<_> = crate::hp::packetizer::split_annexb(&frame).into_iter()
+                    .map(|nal| (nal[0] >> 1) & 0x3f).collect();
+                if types.iter().any(|kind| (16..=23).contains(kind)) {
+                    info!(ssrc = self.answer.ssrc, nal_types = ?types, packets = packets - before,
+                        "sent first macOS HEVC random-access picture");
+                    reported_keyframe = true;
+                }
+            }
             if last_report.elapsed() >= Duration::from_secs(1) {
                 let mut report = rtcp::sender_report(
                     self.answer.ssrc, self.answer.remote_ssrc, rtcp::ntp_now(), timestamp, packets, octets,
