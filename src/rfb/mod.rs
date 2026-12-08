@@ -115,6 +115,9 @@ impl Config {
         let mut cmds = handshake::BASE_CLIENT_MESSAGES.to_vec();
         if self.stream_encryption {
             cmds.push(handshake::MSG_SET_ENCRYPTION);
+            if self.input.is_some() {
+                cmds.push(handshake::MSG_ENCRYPTED_EVENT);
+            }
         }
         if self.clipboard_backend.is_some() {
             cmds.extend(crate::clipboard::proto::CLIENT_MSGS);
@@ -222,5 +225,7 @@ mod tests {
             cfg.server_cmds(std::net::Ipv4Addr::LOCALHOST.into()),
             [0, 2, 3, 4, 5, 6, 9, 11, 18, 21, 28, 29, 31, 33]
         );
+        cfg.input = Some(Arc::new(|_, _| Ok(Box::new(crate::input::LoggingSink))));
+        assert!(cfg.server_cmds(std::net::Ipv4Addr::LOCALHOST.into()).contains(&16));
     }
 }

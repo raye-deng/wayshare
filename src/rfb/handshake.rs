@@ -18,6 +18,7 @@ pub const CLIENT_FLAG_APPLE: u8 = 0x80;
 
 /// Client message types always advertised in the extended ServerInit bitmap.
 pub const BASE_CLIENT_MESSAGES: &[u8] = &[0, 2, 3, 4, 5, 6, 9, 33];
+pub const MSG_ENCRYPTED_EVENT: u8 = 16;
 pub const MSG_SET_ENCRYPTION: u8 = 18;
 pub const MSG_MEDIA_STREAM_CONFIG: u8 = 28;
 pub const MSG_SET_DISPLAY_CONFIG: u8 = 29;
@@ -394,6 +395,14 @@ pub(crate) mod tests {
         user: &str,
         pass: &str,
     ) -> Result<u32> {
+        Ok(drive_client_with_key(client, user, pass).await?.0)
+    }
+
+    pub(crate) async fn drive_client_with_key<S: AsyncRead + AsyncWrite + Unpin>(
+        client: &mut S,
+        user: &str,
+        pass: &str,
+    ) -> Result<(u32, [u8; 16])> {
         let mut v = [0u8; 12];
         client.read_exact(&mut v).await?;
         assert_eq!(&v, SERVER_VERSION);
@@ -408,9 +417,9 @@ pub(crate) mod tests {
         let mut y = vec![0u8; key_len];
         client.read_exact(&mut p).await?;
         client.read_exact(&mut y).await?;
-        let (msg, _) = client_respond(g, &p, &y, user, pass);
+        let (msg, key) = client_respond(g, &p, &y, user, pass);
         client.write_all(&msg).await?;
-        Ok(client.read_u32().await?)
+        Ok((client.read_u32().await?, key))
     }
 
     #[tokio::test]

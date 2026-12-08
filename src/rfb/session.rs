@@ -692,6 +692,7 @@ impl Session {
             return Ok(());
         };
         self.out.send(&msg).await?;
+        self.input.set_apple_point_extent(d.points.0, d.points.1);
         info!(
             pixels = ?d.pixels,
             points = ?d.points,
@@ -1204,7 +1205,7 @@ mod tests {
     use super::*;
     use crate::auth::StaticPassword;
     use crate::rfb::media::{MediaAnswer, MediaPorts, MediaStreamConfig};
-    use crate::rfb::{AuthConfig, DisplayControl, handshake::tests::drive_client};
+    use crate::rfb::{AuthConfig, DisplayControl, handshake::tests::{drive_client, drive_client_with_key}};
     use std::sync::Mutex as StdMutex;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
@@ -1261,7 +1262,8 @@ mod tests {
 
     struct FakeInput(Arc<Log>);
     impl InputSink for FakeInput {
-        fn key(&mut self, _: bool, _: u32, _: Option<u16>) -> Result<()> {
+        fn key(&mut self, down: bool, _: u32, code: Option<u16>) -> Result<()> {
+            self.0.push(format!("key {down} {code:?}"));
             Ok(())
         }
         fn pointer(&mut self, x: i32, _: i32, _: u8) -> Result<()> {
@@ -1296,6 +1298,11 @@ mod tests {
 
     /// Runs one session on loopback; returns the client positioned after ServerInit.
     async fn start(cfg: Config) -> Result<(TcpStream, tokio::task::JoinHandle<Result<()>>)> {
+        let (client, server, _) = start_with_key(cfg).await?;
+        Ok((client, server))
+    }
+
+    async fn start_with_key(cfg: Config) -> Result<(TcpStream, tokio::task::JoinHandle<Result<()>>, [u8; 16])> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(async move {
@@ -1303,13 +1310,14 @@ mod tests {
             run(stream, Arc::new(cfg), 7).await
         });
         let mut client = TcpStream::connect(addr).await?;
-        assert_eq!(drive_client(&mut client, "wes", "pw").await?, 0);
+        let (status, key) = drive_client_with_key(&mut client, "wes", "pw").await?;
+        assert_eq!(status, 0);
         client.write_all(&[0x81]).await?;
         let mut init = [0u8; 24];
         client.read_exact(&mut init).await?;
         let mut name = vec![0u8; u32::from_be_bytes(init[20..24].try_into().unwrap()) as usize];
         client.read_exact(&mut name).await?;
-        Ok((client, server))
+        Ok((client, server, key))
     }
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -1392,7 +1400,7 @@ mod tests {
         cfg.frame_source = Arc::new(|| Ok(Box::new(Desktop(Frame {
             width: 64, height: 48, pixels: vec![0x0012_3456; 64 * 48],
         }))));
-        let (mut client, server) = start(cfg).await.unwrap();
+        let (mut client, server, key) = start_with_key(cfg).await.unwrap();
         // Unchanged MOOR standard opts into bitmap encodings, not media.
         client.write_all(&[2, 0, 0, 1, 0, 0, 0, 0]).await.unwrap();
         client.write_all(&[3, 0, 0, 0, 0, 0, 0, 1, 0, 1]).await.unwrap();
@@ -1401,6 +1409,16 @@ mod tests {
         assert_eq!(&frame[16..19], &[0x56, 0x34, 0x12]);
         client.write_all(&[5, 0, 0, 8, 0, 9]).await.unwrap();
         wait_until("standard pointer", || log.has("pointer 8")).await;
+        // MOOR uses Apple encrypted blocks for physical keys and click edges.
+        for (flags, mut block) in [
+            (3, [0xff, 1, 0, 0, 0, 0x61, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0]),
+            (5, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 2, 0, 10, 0, 9]),
+        ] {
+            crate::rfb::dh::ecb_encrypt(&key, &mut block);
+            client.write_all(&[16, flags]).await.unwrap();
+            client.write_all(&block).await.unwrap();
+        }
+        wait_until("Apple input", || log.has("key true Some(0)") && log.has("pointer 10")).await;
         drop(client);
         server.await.unwrap().unwrap();
         assert!(!log.has("configure 7"));

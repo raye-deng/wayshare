@@ -69,7 +69,7 @@ unsafe extern "C" {
         ctx: *mut c_void,
     ) -> c_int;
     fn ws_key(code: u16, down: c_int);
-    fn ws_pointer(display: u32, x: f64, y: f64, old: u8, buttons: u8);
+    fn ws_pointer(display: u32, x: f64, y: f64, old: u8, buttons: u8, click_count: u8);
     fn ws_scroll(x: i32, y: i32);
 }
 
@@ -339,10 +339,10 @@ struct Input {
 }
 
 impl Input {
-    fn post_pointer(&self, buttons: u8) {
+    fn post_pointer(&self, buttons: u8, click_count: u8) {
         let (x, y) = self.position;
         let ratio = |v: i32, extent: u32| f64::from(v).clamp(0.0, f64::from(extent.saturating_sub(1))) / f64::from(extent.max(1));
-        unsafe { ws_pointer(self.display.id, ratio(x, self.width), ratio(y, self.height), self.buttons, buttons) };
+        unsafe { ws_pointer(self.display.id, ratio(x, self.width), ratio(y, self.height), self.buttons, buttons, click_count) };
     }
 }
 
@@ -369,9 +369,12 @@ impl InputSink for Input {
         Ok(())
     }
     fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Result<()> {
+        self.pointer_click(x, y, buttons, 0)
+    }
+    fn pointer_click(&mut self, x: i32, y: i32, buttons: u8, click_count: u8) -> Result<()> {
         if self.display.id == 0 { return Ok(()); }
         self.position = (x, y);
-        self.post_pointer(buttons & 7);
+        self.post_pointer(buttons & 7, click_count);
         self.buttons = buttons & 7;
         let bit = |n: u32| i32::from(buttons & (1u8 << n) != 0u8);
         unsafe { ws_scroll(bit(5) - bit(6), bit(3) - bit(4)) };
@@ -383,6 +386,9 @@ impl InputSink for Input {
         Ok(())
     }
     fn set_extent(&mut self, width: u32, height: u32) { self.width = width; self.height = height; }
+    fn set_apple_point_extent(&mut self, width: u16, height: u16) {
+        self.set_extent(width.into(), height.into());
+    }
     fn set_capture_target(&mut self, id: u32) { self.display.id = id; }
     fn set_input_source(&mut self, _id: &str) -> Result<()> { Ok(()) }
     fn release_all(&mut self) -> Result<()> {
@@ -390,7 +396,7 @@ impl InputSink for Input {
             unsafe { ws_key(code, 0) };
         }
         if self.buttons != 0 {
-            self.post_pointer(0);
+            self.post_pointer(0, 0);
             self.buttons = 0;
         }
         Ok(())

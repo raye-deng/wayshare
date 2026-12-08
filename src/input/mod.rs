@@ -36,9 +36,14 @@ pub trait InputSink: Send {
     }
     /// `buttons` as on the wire: bits 0-2 buttons, 3/4 wheel up/down, 5/6 wheel left/right.
     fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Result<()>;
+    fn pointer_click(&mut self, x: i32, y: i32, buttons: u8, _click_count: u8) -> Result<()> {
+        self.pointer(x, y, buttons)
+    }
     fn scroll(&mut self, ev: &ScrollEvent) -> Result<()>;
     /// Pointer coordinate space; call when the framebuffer is resized.
     fn set_extent(&mut self, width: u32, height: u32);
+    /// Geometry communicated to Apple viewers; some send logical coordinates.
+    fn set_apple_point_extent(&mut self, _width: u16, _height: u16) {}
     /// Maps absolute pointer coordinates into this session's native display.
     fn set_capture_target(&mut self, _id: u32) {}
     /// Client msg 26. Unknown sources are ignored.
@@ -179,7 +184,8 @@ pub fn apply_block<S: InputSink + ?Sized>(
     if has_mouse {
         let x = i16::from_be_bytes([b[12], b[13]]) as i32;
         let y = i16::from_be_bytes([b[14], b[15]]) as i32;
-        sink.pointer(x, y, b[11])?;
+        let click_count = if flags & 1 != 0 { (flags >> 1) & 7 } else { 0 };
+        sink.pointer_click(x, y, b[11], click_count)?;
     }
     Ok(())
 }

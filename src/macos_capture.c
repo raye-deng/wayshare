@@ -170,18 +170,23 @@ void ws_key(uint16_t code, int down) { post(CGEventCreateKeyboardEvent(NULL, cod
 void ws_scroll(int32_t x, int32_t y) {
     if (x || y) post(CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, y, x));
 }
-void ws_pointer(uint32_t display, double x, double y, uint8_t old, uint8_t buttons) {
+void ws_pointer(uint32_t display, double x, double y, uint8_t old, uint8_t buttons, uint8_t click_count) {
     if (!CGDisplayIsActive(display)) return;
     CGRect bounds = CGDisplayBounds(display);
     CGPoint p = CGPointMake(bounds.origin.x + x * bounds.size.width, bounds.origin.y + y * bounds.size.height);
-    const CGMouseButton mouse[] = {kCGMouseButtonLeft, kCGMouseButtonCenter, kCGMouseButtonRight};
-    const CGEventType press[] = {kCGEventLeftMouseDown, kCGEventOtherMouseDown, kCGEventRightMouseDown};
-    const CGEventType lift[] = {kCGEventLeftMouseUp, kCGEventOtherMouseUp, kCGEventRightMouseUp};
-    const CGEventType drag[] = {kCGEventLeftMouseDragged, kCGEventOtherMouseDragged, kCGEventRightMouseDragged};
+    // Apple Screen Sharing uses CGMouseButton indices on the wire, unlike
+    // the middle/right order of base RFB.
+    const CGMouseButton mouse[] = {kCGMouseButtonLeft, kCGMouseButtonRight, kCGMouseButtonCenter};
+    const CGEventType press[] = {kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown};
+    const CGEventType lift[] = {kCGEventLeftMouseUp, kCGEventRightMouseUp, kCGEventOtherMouseUp};
+    const CGEventType drag[] = {kCGEventLeftMouseDragged, kCGEventRightMouseDragged, kCGEventOtherMouseDragged};
     for (unsigned i = 0; i < 3; ++i) {
         uint8_t bit = 1 << i;
-        if ((old ^ buttons) & bit)
-            post(CGEventCreateMouseEvent(NULL, (buttons & bit) ? press[i] : lift[i], p, mouse[i]));
+        if ((old ^ buttons) & bit) {
+            CGEventRef event = CGEventCreateMouseEvent(NULL, (buttons & bit) ? press[i] : lift[i], p, mouse[i]);
+            if (event) CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_count ? click_count : 1);
+            post(event);
+        }
     }
     for (unsigned i = 0; i < 3; ++i) {
         if ((old & buttons) & (1 << i)) { post(CGEventCreateMouseEvent(NULL, drag[i], p, mouse[i])); return; }
