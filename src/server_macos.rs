@@ -203,7 +203,8 @@ impl VirtualDisplay {
             .context("CoreGraphics could not create a virtual display")?;
         let mut display = Self { handle, id, mode };
         display.apply_or_read_back(mode, (0, 0))?;
-        info!(display_id = id, mode = ?display.mode, "created independent macOS virtual display");
+        let actual = display.mode;
+        info!(display_id = id, mode = ?actual, "created independent macOS virtual display");
         Ok(display)
     }
 

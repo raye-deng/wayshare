@@ -93,7 +93,9 @@ int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scal
             CGDisplayModeRef current = CGDisplayCopyDisplayMode(id);
             BOOL selected = matches(current, width, height, scale);
             if (current) CGDisplayModeRelease(current);
-            if (selected && CGDisplayIsActive(id) && !CGDisplayIsInMirrorSet(id)) return 1;
+            if (selected && CGDisplayIsActive(id) && !CGDisplayIsInMirrorSet(id)) {
+                return 1;
+            }
             if (!selected) {
                 NSDictionary *options = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
                 CFArrayRef modes = CGDisplayCopyAllDisplayModes(id, (__bridge CFDictionaryRef)options);
@@ -102,17 +104,14 @@ int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scal
                         CGDisplayModeRef candidate = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
                         if (matches(candidate, width, height, scale)) {
                             foundCandidate = YES;
-                            lastSetError = CGDisplaySetDisplayMode(id, candidate, NULL);
-                            if (lastSetError != kCGErrorSuccess) {
-                                CGDisplayConfigRef configuration = NULL;
-                                lastSetError = CGBeginDisplayConfiguration(&configuration);
+                            CGDisplayConfigRef configuration = NULL;
+                            lastSetError = CGBeginDisplayConfiguration(&configuration);
+                            if (lastSetError == kCGErrorSuccess) {
+                                lastSetError = CGConfigureDisplayWithDisplayMode(configuration, id, candidate, NULL);
                                 if (lastSetError == kCGErrorSuccess) {
-                                    lastSetError = CGConfigureDisplayWithDisplayMode(configuration, id, candidate, NULL);
-                                    if (lastSetError == kCGErrorSuccess) {
-                                        lastSetError = CGCompleteDisplayConfiguration(configuration, kCGConfigureForSession);
-                                    } else {
-                                        CGCancelDisplayConfiguration(configuration);
-                                    }
+                                    lastSetError = CGCompleteDisplayConfiguration(configuration, kCGConfigureForSession);
+                                } else {
+                                    CGCancelDisplayConfiguration(configuration);
                                 }
                             }
                             break;
