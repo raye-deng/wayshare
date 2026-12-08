@@ -28,7 +28,9 @@ pub struct PacketizerConfig {
     pub payload_type: u8,
     pub tiles: u8,
     pub mtu_payload: usize,
-    /// Must be nonzero: the receiver treats DON 0 as invalid.
+    /// Whether packets carry the decode-order field used by tiled streams.
+    pub include_donl: bool,
+    /// Must be nonzero when transmitted: the receiver treats DON 0 as invalid.
     pub don_base: u16,
     pub frame_number_base: u16,
     /// First RTP sequence number of every tile.
@@ -51,6 +53,7 @@ impl PacketizerConfig {
             payload_type,
             tiles,
             mtu_payload: DEFAULT_MTU_PAYLOAD,
+            include_donl: true,
             don_base: rand::random::<u16>() | 1,
             frame_number_base: rand::random(),
             initial_seq: rand::random(),
@@ -221,7 +224,8 @@ impl Packetizer {
         refresh: bool,
         last_tile: bool,
     ) -> Vec<Vec<u8>> {
-        let donl = don.to_be_bytes();
+        let don_bytes = don.to_be_bytes();
+        let donl = if self.cfg.include_donl { &don_bytes[..] } else { &[] };
         let mtu = self.cfg.mtu_payload;
         let nals: Vec<&[u8]> = nals
             .into_iter()
@@ -257,7 +261,7 @@ impl Packetizer {
             if ap.is_empty() {
                 ap = packet_buffer(mtu);
                 ap.extend_from_slice(&[(n[0] & 0x81) | NAL_AP << 1, n[1]]);
-                ap.extend_from_slice(&donl);
+                ap.extend_from_slice(donl);
             }
             ap.extend_from_slice(&(n.len() as u16).to_be_bytes());
             ap.extend_from_slice(n);
@@ -278,10 +282,11 @@ impl Packetizer {
             } else {
                 Cow::Borrowed(&n[2..])
             };
-            if body.len() + 4 <= mtu {
-                let mut p = packet_buffer(body.len() + 4);
+            let single_len = body.len() + 2 + donl.len();
+            if single_len <= mtu {
+                let mut p = packet_buffer(single_len);
                 p.extend_from_slice(&n[..2]);
-                p.extend_from_slice(&donl);
+                p.extend_from_slice(donl);
                 p.extend_from_slice(&body);
                 out.push(p);
                 continue;
@@ -292,10 +297,10 @@ impl Packetizer {
             for (c, chunk) in chunks.iter().enumerate() {
                 let start = if c == 0 { 0x80 } else { 0 };
                 let end = if c + 1 == chunks.len() { 0x40 } else { 0 };
-                let mut p = packet_buffer(chunk.len() + 5);
+                let mut p = packet_buffer(chunk.len() + 3 + donl.len());
                 p.extend_from_slice(&hdr);
                 p.push(start | end | nal_type(n));
-                p.extend_from_slice(&donl);
+                p.extend_from_slice(donl);
                 p.extend_from_slice(chunk);
                 out.push(p);
             }
@@ -364,6 +369,7 @@ mod tests {
             payload_type: 100,
             tiles: 4,
             mtu_payload: 1300,
+            include_donl: true,
             don_base: 0x1234,
             frame_number_base: 0x2000,
             initial_seq: 0xfffe,
@@ -402,6 +408,43 @@ mod tests {
     fn split() {
         let d = [0, 0, 0, 1, 0x40, 1, 9, 0, 0, 1, 0x42, 1, 0, 0];
         assert_eq!(split_annexb(&d), vec![&[0x40, 1, 9][..], &[0x42, 1][..]]);
+    }
+
+    #[test]
+    fn single_picture_skips_donl_in_aggregation_single_nal_and_fragments() {
+        let mut config = PacketizerConfig::new(1000, 100, 1, (1280, 720));
+        config.include_donl = false;
+        let mut p = Packetizer::new(config);
+        let params = [nal(32, 24), nal(33, 40), nal(34, 8)];
+        let idr = nal(19, 3000);
+        let au = annexb(&[params[0].clone(), params[1].clone(), params[2].clone(), idr.clone()]);
+        let pkts = p.packetize(&[Some(&au)], 4800);
+        let ap = &pkts[0][20..];
+        assert_eq!(nal_type(ap), NAL_AP);
+        let mut offset = 2;
+        for expected in &params {
+            let size = usize::from(u16::from_be_bytes(ap[offset..offset+2].try_into().unwrap()));
+            offset += 2;
+            assert_eq!(&ap[offset..offset+size], expected.as_slice());
+            offset += size;
+        }
+        assert_eq!(offset, ap.len());
+
+        let mut body = Vec::new();
+        for packet in &pkts[1..] {
+            let fu = &packet[20..];
+            assert_eq!(nal_type(fu), NAL_FU);
+            body.extend_from_slice(&fu[3..]);
+        }
+        assert!(body.starts_with(&idr[2..]));
+        assert_ne!(body.last().unwrap() & CB_END_OF_FRAME, 0);
+        assert_ne!(pkts.last().unwrap()[1] & 0x80, 0);
+
+        let inter = nal(1, 80);
+        let au = annexb(&[inter.clone()]);
+        let pkts = p.packetize(&[Some(&au)], 5600);
+        assert_eq!(pkts.len(), 1);
+        assert!(pkts[0][20..].starts_with(&inter));
     }
 
     #[test]

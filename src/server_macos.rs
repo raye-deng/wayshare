@@ -327,9 +327,12 @@ struct Stream {
 impl Stream {
     fn run(self, stop: &AtomicBool) -> Result<()> {
         let mut encoder = Encoder::new(self.display.extent, self.bitrate)?;
-        let mut packetizer = Packetizer::new(PacketizerConfig::new(
+        let mut config = PacketizerConfig::new(
             self.answer.ssrc, self.answer.payload_type, 1, self.display.extent,
-        ));
+        );
+        // MOOR parses decode-order fields only when more than one band was negotiated.
+        config.include_donl = false;
+        let mut packetizer = Packetizer::new(config);
         let (mut tx, mut rx) = (SrtpContext::new(&self.tx_key), SrtpContext::new(&self.rx_key));
         let start = Instant::now();
         let mut last_report = start;
