@@ -2,6 +2,7 @@
 // symbols are linked, so non-HP operation can still work if they are absent.
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 
 @interface WSVirtualDescriptor : NSObject
 @property unsigned int vendorID, productID, serialNum, serialNumber;
@@ -72,7 +73,11 @@ int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scal
         if (!mode) return 0;
         settings.hiDPI = scale == 2;
         settings.modes = @[mode];
-        if (![display applySettings:settings]) return 0;
+        if (![display applySettings:settings]) {
+            fprintf(stderr, "virtual display %u rejected applying %ux%u @%ux\n",
+                display.displayID, width, height, scale);
+            return 0;
+        }
 
         CGDirectDisplayID id = display.displayID;
         for (int attempt = 0; attempt < 20; ++attempt) {
@@ -81,7 +86,8 @@ int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scal
             if (current) CGDisplayModeRelease(current);
             if (selected && CGDisplayIsActive(id) && !CGDisplayIsInMirrorSet(id)) return 1;
             if (!selected) {
-                CFArrayRef modes = CGDisplayCopyAllDisplayModes(id, NULL);
+                NSDictionary *options = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+                CFArrayRef modes = CGDisplayCopyAllDisplayModes(id, (__bridge CFDictionaryRef)options);
                 if (modes) {
                     for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
                         CGDisplayModeRef candidate = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
@@ -95,6 +101,12 @@ int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scal
             }
             [NSThread sleepForTimeInterval:0.025];
         }
+        CGDisplayModeRef last = CGDisplayCopyDisplayMode(id);
+        fprintf(stderr, "virtual display %u requested %ux%u @%ux, got %zux%zu (%zux%zu pixels)\n",
+            id, width, height, scale, last ? CGDisplayModeGetWidth(last) : 0,
+            last ? CGDisplayModeGetHeight(last) : 0, last ? CGDisplayModeGetPixelWidth(last) : 0,
+            last ? CGDisplayModeGetPixelHeight(last) : 0);
+        if (last) CGDisplayModeRelease(last);
         return 0;
     }
 }

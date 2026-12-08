@@ -291,3 +291,128 @@ int ws_macos_arrow(uint32_t *pixels, size_t length, uint16_t geometry[4]) {
         return 1;
     }
 }
+
+// Only used if Quartz cannot return a native-size frame from the virtual output.
+@interface WayshareVideoCapture : NSObject <SCStreamOutput, SCStreamDelegate> {
+    CVPixelBufferRef _latest;
+}
+@property(nonatomic, strong) dispatch_queue_t queue;
+@property(nonatomic, strong) NSLock *videoLock;
+@property(nonatomic, strong) SCStream *videoStream;
+@property(atomic) BOOL closed;
+@property(atomic) BOOL failed;
+- (void)openDisplay:(CGDirectDisplayID)display width:(size_t)w height:(size_t)h;
+- (void)close;
+- (CVPixelBufferRef)copyFrame CF_RETURNS_RETAINED;
+@end
+
+@implementation WayshareVideoCapture
+- (void)openDisplay:(CGDirectDisplayID)display width:(size_t)w height:(size_t)h {
+    self.videoLock = [[NSLock alloc] init];
+    self.queue = dispatch_queue_create("cn.makesall.wayshare.video", DISPATCH_QUEUE_SERIAL);
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+        completionHandler:^(SCShareableContent *content, NSError *error) {
+            dispatch_async(self.queue, ^{
+                if (self.closed) return;
+                SCDisplay *target = nil;
+                for (SCDisplay *d in content.displays) {
+                    if (d.displayID == display) { target = d; break; }
+                }
+                if (error || !target) {
+                    self.failed = YES;
+                    NSLog(@"virtual video display %u unavailable to ScreenCaptureKit: %@", display, error);
+                    return;
+                }
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+                SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                cfg.width = w;
+                cfg.height = h;
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+                cfg.minimumFrameInterval = CMTimeMake(1, 30);
+                cfg.showsCursor = NO;
+                cfg.capturesAudio = NO;
+                cfg.queueDepth = 3;
+                SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];
+                NSError *addError = nil;
+                if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self.queue error:&addError]) {
+                    self.failed = YES;
+                    NSLog(@"virtual video output registration failed: %@", addError);
+                    return;
+                }
+                self.videoStream = stream;
+                [stream startCaptureWithCompletionHandler:^(NSError *startError) {
+                    if (startError && !self.closed) {
+                        self.failed = YES;
+                        NSLog(@"virtual video capture failed: %@", startError);
+                    }
+                }];
+            });
+        }];
+}
+
+- (void)dealloc { if (_latest) CVPixelBufferRelease(_latest); }
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    if (!self.closed) {
+        self.failed = YES;
+        NSLog(@"virtual video capture stopped: %@", error);
+    }
+}
+
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
+    if (self.closed || type != SCStreamOutputTypeScreen || !CMSampleBufferDataIsReady(sample)) return;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    if (!attachments || !CFArrayGetCount(attachments)) return;
+    NSDictionary *metadata = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+    NSNumber *status = metadata[SCStreamFrameInfoStatus];
+    if (!status || status.integerValue != SCFrameStatusComplete) return;
+    CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
+    if (!image) return;
+    [self.videoLock lock];
+    if (_latest) CVPixelBufferRelease(_latest);
+    _latest = CVPixelBufferRetain(image);
+    [self.videoLock unlock];
+}
+
+- (CVPixelBufferRef)copyFrame {
+    [self.videoLock lock];
+    CVPixelBufferRef image = _latest ? CVPixelBufferRetain(_latest) : NULL;
+    [self.videoLock unlock];
+    return image;
+}
+
+- (void)close {
+    self.closed = YES;
+    dispatch_async(self.queue, ^{
+        SCStream *stream = self.videoStream;
+        self.videoStream = nil;
+        if (!stream) return;
+        [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:NULL];
+        [stream stopCaptureWithCompletionHandler:^(__unused NSError *error) {}];
+    });
+}
+@end
+
+void *ws_video_start(uint32_t id, size_t w, size_t h) {
+    @autoreleasepool {
+        WayshareVideoCapture *capture = [[WayshareVideoCapture alloc] init];
+        [capture openDisplay:id width:w height:h];
+        return (__bridge_retained void *)capture;
+    }
+}
+
+int ws_video_read(void *handle, CVPixelBufferRef *frame) {
+    @autoreleasepool {
+        WayshareVideoCapture *capture = (__bridge WayshareVideoCapture *)handle;
+        if (capture.failed) return -1;
+        *frame = [capture copyFrame];
+        return *frame != NULL;
+    }
+}
+
+void ws_video_stop(void *handle) {
+    @autoreleasepool {
+        WayshareVideoCapture *capture = CFBridgingRelease(handle);
+        [capture close];
+    }
+}

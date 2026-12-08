@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -122,24 +123,44 @@ Encoder *ws_encoder_new(int w, int h, int bitrate) {
     return e;
 }
 
-int ws_encode(Encoder *e, uint32_t display, int refresh, encoded_fn send, void *ctx) {
-    if (CVPixelBufferLockBaseAddress(e->pixel, 0)) return 0;
-    int ok = draw(display, CVPixelBufferGetBaseAddress(e->pixel),
-        CVPixelBufferGetBytesPerRow(e->pixel), CVPixelBufferGetWidth(e->pixel),
-        CVPixelBufferGetHeight(e->pixel), 1);
-    CVPixelBufferUnlockBaseAddress(e->pixel, 0);
-    if (!ok) return 0;
+static int encode_image(Encoder *e, CVPixelBufferRef image, int refresh, encoded_fn send, void *ctx) {
     const void *keys[] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
     const void *values[] = {kCFBooleanTrue};
     CFDictionaryRef props = refresh ? CFDictionaryCreate(NULL, keys, values, 1,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
     Sink sink = {send, ctx};
-    OSStatus result = VTCompressionSessionEncodeFrame(e->session, e->pixel, CMTimeMake(e->frame++, 30),
+    OSStatus result = VTCompressionSessionEncodeFrame(e->session, image, CMTimeMake(e->frame++, 30),
         CMTimeMake(1, 30), props, &sink, NULL);
     if (props) CFRelease(props);
     // CompleteFrames waits for callback delivery before stack storage and the pixel buffer are reused.
     if (!result) result = VTCompressionSessionCompleteFrames(e->session, kCMTimeInvalid);
-    return result == 0;
+    if (result) fprintf(stderr, "VideoToolbox frame encoding: %d\n", (int)result);
+    return result == 0 ? 1 : -1;
+}
+
+// 1: encoded, 0: no valid pixels yet, -1: encoder or capture stream failed.
+int ws_encode(Encoder *e, uint32_t display, int refresh, encoded_fn send, void *ctx) {
+    if (CVPixelBufferLockBaseAddress(e->pixel, 0)) return -1;
+    int ok = draw(display, CVPixelBufferGetBaseAddress(e->pixel),
+        CVPixelBufferGetBytesPerRow(e->pixel), CVPixelBufferGetWidth(e->pixel),
+        CVPixelBufferGetHeight(e->pixel), 1);
+    CVPixelBufferUnlockBaseAddress(e->pixel, 0);
+    return ok ? encode_image(e, e->pixel, refresh, send, ctx) : 0;
+}
+
+extern int ws_video_read(void *, CVPixelBufferRef *);
+
+int ws_encode_video(Encoder *e, void *capture, int refresh, encoded_fn send, void *ctx) {
+    CVPixelBufferRef image = NULL;
+    int read = ws_video_read(capture, &image);
+    if (read <= 0) return read;
+    int result = 0;
+    if (CVPixelBufferGetWidth(image) == CVPixelBufferGetWidth(e->pixel) &&
+        CVPixelBufferGetHeight(image) == CVPixelBufferGetHeight(e->pixel)) {
+        result = encode_image(e, image, refresh, send, ctx);
+    }
+    CVPixelBufferRelease(image);
+    return result;
 }
 
 static void post(CGEventRef event) {

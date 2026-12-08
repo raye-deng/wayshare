@@ -53,6 +53,15 @@ unsafe extern "C" {
         output: unsafe extern "C" fn(*mut c_void, *const u8, usize),
         ctx: *mut c_void,
     ) -> c_int;
+    fn ws_video_start(display: u32, width: usize, height: usize) -> *mut c_void;
+    fn ws_video_stop(capture: *mut c_void);
+    fn ws_encode_video(
+        encoder: *mut c_void,
+        capture: *mut c_void,
+        refresh: c_int,
+        output: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        ctx: *mut c_void,
+    ) -> c_int;
     fn ws_key(code: u16, down: c_int);
     fn ws_pointer(display: u32, x: f64, y: f64, old: u8, buttons: u8);
     fn ws_scroll(x: i32, y: i32);
@@ -262,7 +271,21 @@ impl DisplayControl for VirtualModes {
         let mut sessions = self.sessions.lock().unwrap();
         let display = sessions.get_mut(&session).context("no session virtual display")?;
         let previous = display.mode;
+        if previous.scale != applied.scale {
+            // macOS 14.0 does not reliably update the backing scale in place.
+            *display = VirtualDisplay::new(applied)?;
+            return Ok(Some(applied));
+        }
         if previous != applied && let Err(error) = display.apply(applied) {
+            // Older WindowServer versions can retain the initial mode table.
+            // Start a fresh display in the requested mode before releasing the old one.
+            match VirtualDisplay::new(applied) {
+                Ok(replacement) => {
+                    *display = replacement;
+                    return Ok(Some(applied));
+                }
+                Err(recreate) => warn!(session, "could not recreate virtual display: {recreate:#}"),
+            }
             if display.apply(previous).is_err() {
                 sessions.remove(&session);
                 warn!(session, "virtual display could not restore its previous mode");
@@ -354,7 +377,7 @@ impl Encoder {
         NonNull::new(unsafe { ws_encoder_new(width.into(), height.into(), bitrate) })
             .map(Self).context("VideoToolbox hardware HEVC encoder is unavailable")
     }
-    fn frame(&mut self, display: u32, refresh: bool, frame: &mut Vec<u8>) -> Result<()> {
+    fn frame(&mut self, display: u32, capture: Option<&VideoCapture>, refresh: bool, frame: &mut Vec<u8>) -> Result<bool> {
         // VideoToolbox completes the callback before ws_encode returns. Only that callback
         // writes the vector, and it copies each borrowed NAL before the callback returns.
         unsafe extern "C" fn output(ctx: *mut c_void, nal: *const u8, len: usize) {
@@ -362,14 +385,34 @@ impl Encoder {
             frame.extend_from_slice(unsafe { std::slice::from_raw_parts(nal, len) });
         }
         frame.clear();
-        let ok = unsafe { ws_encode(self.0.as_ptr(), display, refresh.into(), output, (frame as *mut Vec<u8>).cast()) };
-        ensure!(ok != 0 && !frame.is_empty(), "display capture or HEVC encoding failed");
-        Ok(())
+        let ctx = (frame as *mut Vec<u8>).cast();
+        let result = unsafe {
+            if let Some(capture) = capture {
+                ws_encode_video(self.0.as_ptr(), capture.0.as_ptr(), refresh.into(), output, ctx)
+            } else {
+                ws_encode(self.0.as_ptr(), display, refresh.into(), output, ctx)
+            }
+        };
+        ensure!(result >= 0, "macOS video capture stream or HEVC encoding failed");
+        Ok(result == 1 && !frame.is_empty())
     }
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) { unsafe { ws_encoder_free(self.0.as_ptr()) }; }
+}
+
+struct VideoCapture(NonNull<c_void>);
+
+impl VideoCapture {
+    fn new(display: Display) -> Result<Self> {
+        NonNull::new(unsafe { ws_video_start(display.id, display.extent.0.into(), display.extent.1.into()) })
+            .map(Self).context("could not start ScreenCaptureKit for the virtual display")
+    }
+}
+
+impl Drop for VideoCapture {
+    fn drop(&mut self) { unsafe { ws_video_stop(self.0.as_ptr()) }; }
 }
 
 pub struct MacHp {
@@ -519,6 +562,8 @@ impl Stream {
         let mut last_report = start;
         let mut feedback = None::<Instant>;
         let mut last_refresh = None::<Instant>;
+        let mut video_capture = None;
+        let mut no_frame_since = None::<Instant>;
         let mut frame = Vec::new();
         let offset = rand::random();
         let (mut packets, mut octets) = (0u32, 0u32);
@@ -564,8 +609,18 @@ impl Stream {
             }
             let timeout = if feedback.is_some() { 10 } else { 15 };
             ensure!(feedback.unwrap_or(start).elapsed() < Duration::from_secs(timeout), "no valid viewer RTCP");
+            if !encoder.frame(self.display.id, video_capture.as_ref(), refresh, &mut frame)? {
+                if video_capture.is_none() {
+                    info!(display_id = self.display.id, "waiting for native-size virtual display frames from ScreenCaptureKit");
+                    video_capture = Some(VideoCapture::new(self.display)?);
+                }
+                let since = no_frame_since.get_or_insert(tick);
+                ensure!(since.elapsed() < Duration::from_secs(5), "virtual display produced no native-size frame");
+                thread::sleep(PERIOD.saturating_sub(tick.elapsed()));
+                continue;
+            }
+            no_frame_since = None;
             if refresh { last_refresh = Some(tick); }
-            encoder.frame(self.display.id, refresh, &mut frame)?;
             let timestamp = rtp_timestamp(start.elapsed(), offset);
             let before = packets;
             packetizer.packetize_each(&[Some(&frame)], timestamp, |mut packet| {

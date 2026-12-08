@@ -43,15 +43,20 @@ int main(void) {
         BOOL physical = before && model != 0x76697274;
         void *handle = ws_virtual_create(arc4random() | 1, &id);
         if (!handle) return 1;
-        BOOL ok = id != before && check(handle, id, 1280, 720, 1) &&
-            check(handle, id, 1280, 820, 2) && check(handle, id, 960, 720, 1);
+        BOOL ok = id != before && check(handle, id, 1280, 720, 1);
+        CGDirectDisplayID retina = 0;
+        void *replacement = ws_virtual_create(arc4random() | 1, &retina);
+        ok = ok && replacement && retina != id &&
+            check(replacement, retina, 1280, 720, 2) &&
+            check(replacement, retina, 1327, 862, 2);
         BOOL kept = !physical || active(before);
+        if (replacement) ws_virtual_destroy(replacement);
         ws_virtual_destroy(handle);
-        for (int i = 0; i < 100 && active(id); ++i) {
+        for (int i = 0; i < 100 && (active(id) || (retina && active(retina))); ++i) {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, false);
             [NSThread sleepForTimeInterval:0.025];
         }
-        BOOL released = !active(id);
+        BOOL released = !active(id) && (!retina || !active(retina));
         printf("released=%d physical_preserved=%d previous=%u model=%x current=%u online=%d\n",
             released, kept, before, model, CGMainDisplayID(), CGDisplayIsOnline(id));
         return !(ok && released && kept);
