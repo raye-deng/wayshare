@@ -692,7 +692,6 @@ impl Session {
             return Ok(());
         };
         self.out.send(&msg).await?;
-        self.input.set_apple_point_extent(d.points.0, d.points.1);
         info!(
             pixels = ?d.pixels,
             points = ?d.points,

@@ -338,11 +338,20 @@ struct Input {
     keys: BTreeSet<u16>,
 }
 
+// With an unscaled Apple DisplayInfo reply, MOOR sends framebuffer pixels,
+// even when the native display has a Retina backing scale. Quartz applies the
+// relative position to its own logical bounds.
+fn pointer_fraction(pixel: i32, extent: u32) -> f64 {
+    f64::from(pixel).clamp(0.0, f64::from(extent.saturating_sub(1))) / f64::from(extent.max(1))
+}
+
 impl Input {
     fn post_pointer(&self, buttons: u8, click_count: u8) {
         let (x, y) = self.position;
-        let ratio = |v: i32, extent: u32| f64::from(v).clamp(0.0, f64::from(extent.saturating_sub(1))) / f64::from(extent.max(1));
-        unsafe { ws_pointer(self.display.id, ratio(x, self.width), ratio(y, self.height), self.buttons, buttons, click_count) };
+        unsafe {
+            ws_pointer(self.display.id, pointer_fraction(x, self.width),
+                pointer_fraction(y, self.height), self.buttons, buttons, click_count)
+        };
     }
 }
 
@@ -386,9 +395,6 @@ impl InputSink for Input {
         Ok(())
     }
     fn set_extent(&mut self, width: u32, height: u32) { self.width = width; self.height = height; }
-    fn set_apple_point_extent(&mut self, width: u16, height: u16) {
-        self.set_extent(width.into(), height.into());
-    }
     fn set_capture_target(&mut self, id: u32) { self.display.id = id; }
     fn set_input_source(&mut self, _id: &str) -> Result<()> { Ok(()) }
     fn release_all(&mut self) -> Result<()> {
@@ -700,6 +706,14 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retina_wire_pixels_reach_bottom_right_without_clamping_to_dock() {
+        let (width, height) = (2064, 1904);
+        assert_eq!(pointer_fraction(1032, width) * 1032.0, 516.0);
+        assert_eq!(pointer_fraction(1428, height) * 952.0, 714.0);
+        assert_eq!(pointer_fraction(1903, height) * 952.0, 951.5);
+    }
 
     #[test]
     fn mirror_replies_with_the_exact_moor_retina_geometry() {

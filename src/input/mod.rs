@@ -42,8 +42,6 @@ pub trait InputSink: Send {
     fn scroll(&mut self, ev: &ScrollEvent) -> Result<()>;
     /// Pointer coordinate space; call when the framebuffer is resized.
     fn set_extent(&mut self, width: u32, height: u32);
-    /// Geometry communicated to Apple viewers; some send logical coordinates.
-    fn set_apple_point_extent(&mut self, _width: u16, _height: u16) {}
     /// Maps absolute pointer coordinates into this session's native display.
     fn set_capture_target(&mut self, _id: u32) {}
     /// Client msg 26. Unknown sources are ignored.
