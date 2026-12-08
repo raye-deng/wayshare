@@ -23,7 +23,7 @@ jobs:
           git -C "$work" fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git -C "$work" checkout --detach FETCH_HEAD
           cd "$work"
-          rustup run stable cargo test --locked --no-default-features --lib
+          rustup run stable cargo test --locked --release --no-default-features --target x86_64-apple-darwin --lib
           rustup run stable cargo build --locked --release --no-default-features --target x86_64-apple-darwin
           binary=target/x86_64-apple-darwin/release/wayshare
           otool -arch x86_64 -l "$binary" | grep -A 4 LC_BUILD_VERSION

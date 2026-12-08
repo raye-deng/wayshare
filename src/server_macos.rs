@@ -171,7 +171,7 @@ impl InputSink for Input {
         self.position = (x, y);
         self.post_pointer(buttons & 7);
         self.buttons = buttons & 7;
-        let bit = |n| i32::from(buttons & (1u8 << n) != 0);
+        let bit = |n: u32| i32::from(buttons & (1u8 << n) != 0u8);
         unsafe { ws_scroll(bit(5) - bit(6), bit(3) - bit(4)) };
         Ok(())
     }
