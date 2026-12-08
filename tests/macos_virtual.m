@@ -3,6 +3,10 @@
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char **environ;
 
 extern void *ws_virtual_create(uint32_t serial, uint32_t *displayID);
 extern int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scale, uint32_t oldWidth, uint32_t oldHeight);
@@ -38,7 +42,18 @@ static BOOL check(void *handle, CGDirectDisplayID id, uint32_t width, uint32_t h
         w == width * scale && h == height * scale && iw == w && ih == h;
 }
 
-int main(void) {
+static BOOL releasedInNewProcess(const char *program, CGDirectDisplayID id) {
+    char display[16];
+    snprintf(display, sizeof(display), "%u", id);
+    char *args[] = {(char *)program, display, NULL};
+    pid_t pid;
+    int status;
+    return posix_spawnp(&pid, program, NULL, NULL, args, environ) == 0 &&
+        waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2) return active((CGDirectDisplayID)strtoul(argv[1], NULL, 10)) ? 1 : 0;
     @autoreleasepool {
         CGDirectDisplayID before = CGMainDisplayID(), id = 0;
         unsigned int model = CGDisplayModelNumber(before);
@@ -52,11 +67,12 @@ int main(void) {
             check(handle, id, 1327, 862, 2, 1032, 912);
         BOOL kept = !physical || active(before);
         ws_virtual_destroy(handle);
-        for (int i = 0; i < 100 && active(id); ++i) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, false);
-            [NSThread sleepForTimeInterval:0.025];
+        // The owning process can keep a stale Quartz display-list cache.
+        BOOL released = NO;
+        for (int i = 0; i < 12 && !released; ++i) {
+            released = releasedInNewProcess(argv[0], id);
+            if (!released) [NSThread sleepForTimeInterval:0.1];
         }
-        BOOL released = !active(id);
         printf("released=%d physical_preserved=%d previous=%u model=%x current=%u online=%d\n",
             released, kept, before, model, CGMainDisplayID(), CGDisplayIsOnline(id));
         return !(ok && released && kept);
