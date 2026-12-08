@@ -1,0 +1,41 @@
+name: Intel macOS build
+
+on:
+  push:
+    branches: [wes/macos-high-performance]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - name: Build and test the Apple Screen Sharing server
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          set -euo pipefail
+          work="$HOME/.workspace/wayshare/worktree_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$work"
+          git -C "$work" init --quiet
+          git -C "$work" fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C "$work" checkout --detach FETCH_HEAD
+          cd "$work"
+          rustup run stable cargo test --locked --no-default-features --lib
+          rustup run stable cargo build --locked --release --no-default-features --target x86_64-apple-darwin
+          binary=target/x86_64-apple-darwin/release/wayshare
+          otool -arch x86_64 -l "$binary" | grep -A 4 LC_BUILD_VERSION
+          mkdir -p "$RUNNER_TEMP/wayshare-artifact"
+          cp "$binary" "$RUNNER_TEMP/wayshare-artifact/wayshare"
+          (cd "$RUNNER_TEMP/wayshare-artifact" && shasum -a 256 wayshare > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wayshare-intel-macos
+          path: ${{ runner.temp }}/wayshare-artifact/
+          retention-days: 3
+          if-no-files-found: error
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- "$HOME/.workspace/wayshare/worktree_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}" "$RUNNER_TEMP/wayshare-artifact"

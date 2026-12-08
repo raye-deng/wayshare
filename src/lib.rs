@@ -16,6 +16,8 @@ pub mod rdp;
 pub mod rfb;
 #[cfg(target_os = "linux")]
 pub mod server_linux;
+#[cfg(target_os = "macos")]
+pub mod server_macos;
 pub mod service;
 pub mod setup;
 pub mod source;

@@ -1,0 +1,386 @@
+//! Single-display macOS host for the Apple RFB and High Performance media layers.
+
+use std::{
+    collections::BTreeSet,
+    ffi::{c_int, c_void},
+    net::{IpAddr, SocketAddr, UdpSocket},
+    ptr::NonNull,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use tracing::{info, warn};
+
+use crate::{
+    hp::{
+        negotiation::{self, Answer, AnswerParams, Offer},
+        packetizer::{Packetizer, PacketizerConfig, rtp_timestamp},
+        rtcp::{self, RtcpEvent},
+        srtp::{self, SrtpContext},
+    },
+    input::{InputFactory, InputSink, ScrollEvent},
+    rfb::{
+        AppliedDisplay, SessionId,
+        media::{HpBackend, KEY_LEN, MediaAnswer, MediaPorts, MediaStreamConfig},
+        session::canonical_ip,
+    },
+    source::{Frame, FrameSource, FrameSourceFactory},
+};
+
+unsafe extern "C" {
+    fn ws_screen_allowed() -> c_int;
+    fn ws_input_allowed() -> c_int;
+    fn ws_display() -> u32;
+    fn ws_display_size(display: u32, width: *mut u32, height: *mut u32);
+    fn ws_capture(display: u32, pixels: *mut u32, width: usize, height: usize) -> c_int;
+    fn ws_encoder_new(w: c_int, h: c_int, bitrate: c_int) -> *mut c_void;
+    fn ws_encoder_free(encoder: *mut c_void);
+    fn ws_encode(
+        encoder: *mut c_void,
+        display: u32,
+        refresh: c_int,
+        output: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        ctx: *mut c_void,
+    ) -> c_int;
+    fn ws_key(code: u16, down: c_int);
+    fn ws_pointer(display: u32, x: f64, y: f64, old: u8, buttons: u8);
+    fn ws_scroll(x: i32, y: i32);
+}
+
+type Extent = (u16, u16);
+const PERIOD: Duration = Duration::from_millis(33);
+
+#[derive(Clone, Copy)]
+pub struct Display {
+    id: u32,
+    extent: Extent,
+}
+
+impl Display {
+    pub fn primary() -> Result<Self> {
+        // Core Graphics returns scalar IDs and writes the two caller-owned dimensions.
+        ensure!(unsafe { ws_screen_allowed() } != 0, "grant Screen Recording access to wayshare");
+        let id = unsafe { ws_display() };
+        let (mut w, mut h) = (0, 0);
+        unsafe { ws_display_size(id, &mut w, &mut h) };
+        ensure!(w >= 2 && h >= 2, "no usable primary display");
+        let scale = (1280.0 / f64::from(w)).min(720.0 / f64::from(h)).min(1.0);
+        let dim = |v: u32| ((f64::from(v) * scale) as u16).max(2) & !1;
+        Ok(Self { id, extent: (dim(w), dim(h)) })
+    }
+
+    pub fn capture_factory(self) -> FrameSourceFactory {
+        Arc::new(move || {
+            let (width, height) = self.extent;
+            let source = Capture {
+                display: self,
+                frame: Frame { width, height, pixels: vec![0; usize::from(width) * usize::from(height)] },
+                last: Instant::now() - PERIOD,
+            };
+            Ok(Box::new(source))
+        })
+    }
+
+    pub fn input_factory(self) -> Result<InputFactory> {
+        ensure!(unsafe { ws_input_allowed() } != 0, "grant Accessibility access to wayshare");
+        Ok(Arc::new(move |w, h| Ok(Box::new(Input {
+            display: self,
+            width: w,
+            height: h,
+            position: (0, 0),
+            buttons: 0,
+            keys: BTreeSet::new(),
+        }))))
+    }
+}
+
+struct Capture {
+    display: Display,
+    frame: Frame,
+    last: Instant,
+}
+
+impl Capture {
+    fn capture(&mut self) -> bool {
+        // The pixel vector is width * height; C only accesses it synchronously.
+        unsafe {
+            ws_capture(
+                self.display.id,
+                self.frame.pixels.as_mut_ptr(),
+                self.frame.width.into(),
+                self.frame.height.into(),
+            ) != 0
+        }
+    }
+}
+
+impl FrameSource for Capture {
+    fn size(&self) -> Extent { self.display.extent }
+    fn advance(&mut self) -> bool {
+        if self.last.elapsed() < PERIOD { return false; }
+        self.last = Instant::now();
+        self.capture()
+    }
+    fn frame(&self) -> &Frame { &self.frame }
+}
+
+struct Input {
+    display: Display,
+    width: u32,
+    height: u32,
+    position: (i32, i32),
+    buttons: u8,
+    keys: BTreeSet<u16>,
+}
+
+impl Input {
+    fn post_pointer(&self, buttons: u8) {
+        let (x, y) = self.position;
+        let ratio = |v: i32, extent: u32| f64::from(v).clamp(0.0, f64::from(extent.saturating_sub(1))) / f64::from(extent.max(1));
+        unsafe { ws_pointer(self.display.id, ratio(x, self.width), ratio(y, self.height), self.buttons, buttons) };
+    }
+}
+
+impl InputSink for Input {
+    fn key(&mut self, down: bool, keysym: u32, mac_keycode: Option<u16>) -> Result<()> {
+        // Apple input normally includes the hardware code. Some clients send only
+        // a keysym for navigation and unmodified US keyboard input.
+        let code = mac_keycode.filter(|c| *c <= 127).or_else(|| {
+            use crate::input::{keysym, kvk};
+            let evdev = keysym::fixed(keysym).or_else(|| keysym::us(keysym).map(|(code, _)| code));
+            (0..128).find(|code| match (keysym::modifier(keysym), evdev) {
+                (Some(m), _) => kvk::modifier(*code).is_some_and(|candidate| {
+                    candidate.key == m.key && candidate.right == m.right
+                }),
+                (_, Some(evdev)) => kvk::to_evdev(*code) == Some(evdev),
+                _ => false,
+            })
+        });
+        if let Some(code) = code {
+            if down { self.keys.insert(code); } else { self.keys.remove(&code); }
+            unsafe { ws_key(code, down.into()) };
+        }
+        Ok(())
+    }
+    fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Result<()> {
+        self.position = (x, y);
+        self.post_pointer(buttons & 7);
+        self.buttons = buttons & 7;
+        let bit = |n| i32::from(buttons & (1u8 << n) != 0);
+        unsafe { ws_scroll(bit(5) - bit(6), bit(3) - bit(4)) };
+        Ok(())
+    }
+    fn scroll(&mut self, ev: &ScrollEvent) -> Result<()> {
+        unsafe { ws_scroll(ev.lines_x.into(), ev.lines_y.into()) };
+        Ok(())
+    }
+    fn set_extent(&mut self, width: u32, height: u32) { self.width = width; self.height = height; }
+    fn set_input_source(&mut self, _id: &str) -> Result<()> { Ok(()) }
+    fn release_all(&mut self) -> Result<()> {
+        for code in std::mem::take(&mut self.keys) {
+            unsafe { ws_key(code, 0) };
+        }
+        if self.buttons != 0 {
+            self.post_pointer(0);
+            self.buttons = 0;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) { let _ = self.release_all(); }
+}
+
+struct Encoder(NonNull<c_void>);
+
+impl Encoder {
+    fn new((width, height): Extent, bitrate: i32) -> Result<Self> {
+        NonNull::new(unsafe { ws_encoder_new(width.into(), height.into(), bitrate) })
+            .map(Self).context("VideoToolbox hardware HEVC encoder is unavailable")
+    }
+    fn frame(&mut self, display: u32, refresh: bool, frame: &mut Vec<u8>) -> Result<()> {
+        // VideoToolbox completes the callback before ws_encode returns. Only that callback
+        // writes the vector, and it copies each borrowed NAL before the callback returns.
+        unsafe extern "C" fn output(ctx: *mut c_void, nal: *const u8, len: usize) {
+            let frame = unsafe { &mut *ctx.cast::<Vec<u8>>() };
+            frame.extend_from_slice(unsafe { std::slice::from_raw_parts(nal, len) });
+        }
+        frame.clear();
+        let ok = unsafe { ws_encode(self.0.as_ptr(), display, refresh.into(), output, (frame as *mut Vec<u8>).cast()) };
+        ensure!(ok != 0 && !frame.is_empty(), "display capture or HEVC encoding failed");
+        Ok(())
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) { unsafe { ws_encoder_free(self.0.as_ptr()) }; }
+}
+
+pub struct MacHp {
+    display: Display,
+    bind: SocketAddr,
+    bitrate: i32,
+    slot: Mutex<Option<Media>>,
+}
+
+struct Media {
+    owner: SessionId,
+    stop: Arc<AtomicBool>,
+    start: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Media {
+    fn running(&self) -> bool { self.handle.as_ref().is_some_and(|h| !h.is_finished()) }
+}
+
+impl Drop for Media {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() { let _ = handle.join(); }
+    }
+}
+
+impl MacHp {
+    pub fn new(display: Display, ip: IpAddr, port: u16, bitrate: Option<u64>) -> Result<Self> {
+        ensure!(port != 0 && port < 65534, "invalid HP port");
+        let bitrate = bitrate.unwrap_or(4_000_000).clamp(200_000, 25_000_000) as i32;
+        Encoder::new(display.extent, bitrate)?;
+        Ok(Self { display, bind: SocketAddr::new(ip, port), bitrate, slot: Mutex::new(None) })
+    }
+}
+
+impl HpBackend for MacHp {
+    fn ports(&self) -> MediaPorts {
+        MediaPorts {
+            flags: 0, audio_port: self.bind.port() + 2, audio_flags: 1,
+            video1_port: self.bind.port(), video1_flags: 1, video2_port: 0, video2_flags: 0,
+        }
+    }
+    fn available(&self, _peer: IpAddr) -> bool {
+        !self.slot.lock().unwrap().as_ref().is_some_and(Media::running)
+    }
+    fn configure(&self, owner: SessionId, peer: SocketAddr, config: MediaStreamConfig) -> Result<Option<MediaAnswer>> {
+        let mut slot = self.slot.lock().unwrap();
+        ensure!(!slot.as_ref().is_some_and(|s| s.owner != owner && s.running()), "media is in use");
+        let mut video = Offer::parse(&config.video1.offer)?;
+        let screen = video.blob.screen.as_mut().context("missing screen settings")?;
+        // The macOS encoder emits one picture. Do not advertise Android/Linux tile formats.
+        screen.tiles_per_frame = Some(1);
+        screen.ltrp_enabled = Some(false);
+        let audio = Offer::parse(&config.audio.offer)?;
+        let (w, h) = self.display.extent;
+        let params = |ssrc| AnswerParams { ssrc, local: None, stream_size: (w.into(), h.into()) };
+        let video = negotiation::answer(&video, &params(rand::random()))?;
+        let audio = negotiation::answer(&audio, &params(rand::random()))?;
+        slot.take();
+        let socket = UdpSocket::bind(self.bind).context("binding High Performance UDP port")?;
+        socket.connect(SocketAddr::new(canonical_ip(peer.ip()), self.bind.port()))?;
+        socket.set_nonblocking(true)?;
+        let (start, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (start_worker, stop_worker) = (start.clone(), stop.clone());
+        let tx_key = config.video1.key_server_to_viewer;
+        let rx_key = config.video1.key_viewer_to_server;
+        let (display, bitrate, answer) = (self.display, self.bitrate, video.clone());
+        let handle = thread::Builder::new().name("macos-hp".into()).spawn(move || {
+            while !start_worker.load(Ordering::Relaxed) {
+                if stop_worker.load(Ordering::Relaxed) { return; }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if let Err(e) = (Stream { display, bitrate, socket, answer, tx_key, rx_key }).run(&stop_worker) {
+                warn!("macOS High Performance media stopped: {e:#}");
+            }
+        })?;
+        *slot = Some(Media { owner, start, stop, handle: Some(handle) });
+        Ok(Some(MediaAnswer {
+            display: Some(AppliedDisplay { pixels: (w, h), points: (w, h), scale: 1.0 }),
+            flags: 1, audio: audio.bytes, video1: video.bytes, video2: vec![],
+        }))
+    }
+    fn answer_sent(&self, owner: SessionId) {
+        if let Some(m) = self.slot.lock().unwrap().as_ref().filter(|m| m.owner == owner) {
+            m.start.store(true, Ordering::Relaxed);
+        }
+    }
+    fn active(&self, owner: SessionId) -> bool {
+        self.slot.lock().unwrap().as_ref().is_some_and(|m| m.owner == owner && m.running())
+    }
+    fn stop(&self, owner: SessionId) {
+        let mut slot = self.slot.lock().unwrap();
+        if slot.as_ref().is_some_and(|m| m.owner == owner) { slot.take(); }
+    }
+}
+
+struct Stream {
+    display: Display,
+    bitrate: i32,
+    socket: UdpSocket,
+    answer: Answer,
+    tx_key: [u8; KEY_LEN],
+    rx_key: [u8; KEY_LEN],
+}
+
+impl Stream {
+    fn run(self, stop: &AtomicBool) -> Result<()> {
+        let mut encoder = Encoder::new(self.display.extent, self.bitrate)?;
+        let mut packetizer = Packetizer::new(PacketizerConfig::new(
+            self.answer.ssrc, self.answer.payload_type, 1, self.display.extent,
+        ));
+        let (mut tx, mut rx) = (SrtpContext::new(&self.tx_key), SrtpContext::new(&self.rx_key));
+        let start = Instant::now();
+        let mut last_report = start;
+        let mut feedback = None::<Instant>;
+        let mut last_refresh = None::<Instant>;
+        let mut frame = Vec::new();
+        let offset = rand::random();
+        let (mut packets, mut octets) = (0u32, 0u32);
+        while !stop.load(Ordering::Relaxed) {
+            let tick = Instant::now();
+            let mut refresh = packets == 0;
+            let mut buffer = [0u8; 2048];
+            for _ in 0..32 {
+                let size = match self.socket.recv(&mut buffer) {
+                    Ok(size) => size,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                    Err(e) => return Err(e.into()),
+                };
+                if !srtp::is_rtcp(&buffer[..size]) { continue; }
+                let mut packet = buffer[..size].to_vec();
+                if rx.unprotect_rtcp(&mut packet).is_err() { continue; }
+                if let Ok(events) = rtcp::parse(&packet) {
+                    if feedback.is_none() { info!("first authenticated RTCP feedback for macOS video"); }
+                    feedback = Some(tick);
+                    refresh |= events.iter().any(|e| matches!(e, RtcpEvent::KeyframeRequest { .. }))
+                        && last_refresh.is_none_or(|last| last.elapsed() >= Duration::from_millis(500));
+                }
+            }
+            let timeout = if feedback.is_some() { 10 } else { 15 };
+            ensure!(feedback.unwrap_or(start).elapsed() < Duration::from_secs(timeout), "no valid viewer RTCP");
+            if refresh { last_refresh = Some(tick); }
+            encoder.frame(self.display.id, refresh, &mut frame)?;
+            let timestamp = rtp_timestamp(start.elapsed(), offset);
+            packetizer.packetize_each(&[Some(&frame)], timestamp, |mut packet| {
+                if tx.protect_rtp(&mut packet).is_ok() && self.socket.send(&packet).is_ok() {
+                    packets = packets.wrapping_add(1);
+                    octets = octets.wrapping_add(packet.len() as u32);
+                }
+            });
+            if last_report.elapsed() >= Duration::from_secs(1) {
+                let mut report = rtcp::sender_report(
+                    self.answer.ssrc, self.answer.remote_ssrc, rtcp::ntp_now(), timestamp, packets, octets,
+                );
+                if tx.protect_rtcp(&mut report).is_ok() { let _ = self.socket.send(&report); }
+                last_report = tick;
+            }
+            thread::sleep(PERIOD.saturating_sub(tick.elapsed()));
+        }
+        Ok(())
+    }
+}

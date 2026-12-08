@@ -337,6 +337,20 @@ async fn run(s: Settings) -> Result<()> {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    if !s.dev.test_pattern {
+        ensure_macos_credentials(&cfg)?;
+        let display = wayshare::server_macos::Display::primary()?;
+        cfg.frame_source = display.capture_factory();
+        if s.input.enabled {
+            cfg.input = Some(display.input_factory()?);
+        }
+        if s.hp.enabled && s.dev.hp_stub_dir.is_none() {
+            cfg.hp = Some(Arc::new(wayshare::server_macos::MacHp::new(
+                display, s.listen.ip(), s.hp.port, s.hp.bitrate,
+            )?));
+        }
+    }
     #[cfg(not(target_os = "linux"))]
     if s.output.is_some() {
         anyhow::bail!("output capture is only supported on Linux");
@@ -401,6 +415,13 @@ async fn run(s: Settings) -> Result<()> {
         warn!("SRP login unavailable: {error:#}; run `wayshare set-password`");
     }
     rfb::serve(s.listen, Arc::new(cfg), shutdown_signal()).await
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_credentials(cfg: &Config) -> Result<()> {
+    anyhow::ensure!(cfg.auth.srp.is_some() && cfg.auth.dh.is_none(),
+        "macOS desktop sharing requires a dedicated SRP verifier; run wayshare set-password");
+    Ok(())
 }
 
 #[cfg(feature = "rdp")]
