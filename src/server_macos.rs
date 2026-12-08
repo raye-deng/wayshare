@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn ws_virtual_create(serial: u32, id: *mut u32) -> *mut c_void;
     fn ws_virtual_mode(handle: *mut c_void, width: u32, height: u32, scale: u32) -> c_int;
     fn ws_virtual_destroy(handle: *mut c_void);
+    fn ws_virtual_current(handle: *mut c_void, geometry: *mut u32) -> c_int;
     fn ws_display() -> u32;
     fn ws_display_size(display: u32, width: *mut u32, height: *mut u32);
     fn ws_capture(display: u32, pixels: *mut u32, width: usize, height: usize, exact: c_int) -> c_int;
@@ -201,17 +202,29 @@ impl VirtualDisplay {
         let handle = NonNull::new(unsafe { ws_virtual_create(rand::random::<u32>() | 1, &mut id) })
             .context("CoreGraphics could not create a virtual display")?;
         let mut display = Self { handle, id, mode };
-        display.apply(mode)?;
-        info!(display_id = id, ?mode, "created independent macOS virtual display");
+        display.apply_or_read_back(mode)?;
+        info!(display_id = id, mode = ?display.mode, "created independent macOS virtual display");
         Ok(display)
     }
 
-    fn apply(&mut self, mode: AppliedDisplay) -> Result<()> {
-        ensure!(unsafe {
-            ws_virtual_mode(self.handle.as_ptr(), mode.points.0.into(), mode.points.1.into(), mode.scale as u32)
-        } != 0, "macOS did not activate the requested virtual display mode");
+    fn apply_or_read_back(&mut self, requested: AppliedDisplay) -> Result<()> {
+        let switched = unsafe {
+            ws_virtual_mode(self.handle.as_ptr(), requested.points.0.into(), requested.points.1.into(), requested.scale as u32)
+        } != 0;
+        let mode = if switched { requested } else { self.read_back()? };
+        if mode != requested {
+            warn!(display_id = self.id, ?requested, actual = ?mode, "keeping the active virtual display mode");
+        }
         self.mode = mode;
         Ok(())
+    }
+
+    fn read_back(&self) -> Result<AppliedDisplay> {
+        let mut geometry = [0u32; 4];
+        ensure!(unsafe { ws_virtual_current(self.handle.as_ptr(), geometry.as_mut_ptr()) } != 0,
+            "WindowServer reported no active virtual display mode");
+        let [w, h, pw, ph] = geometry;
+        validated_geometry(w, h, pw, ph)
     }
 }
 
@@ -241,8 +254,10 @@ impl VirtualModes {
 }
 
 fn requested_geometry(mode: &RequestedMode) -> Result<AppliedDisplay> {
-    let (w, h) = (mode.pixel_width, mode.pixel_height);
-    let (pw, ph) = (mode.point_width, mode.point_height);
+    validated_geometry(mode.pixel_width, mode.pixel_height, mode.point_width, mode.point_height)
+}
+
+fn validated_geometry(w: u32, h: u32, pw: u32, ph: u32) -> Result<AppliedDisplay> {
     // Bound allocation/encoder dimensions before converting to signed wire rectangles.
     ensure!((2..=4096).contains(&w) && (2..=4096).contains(&h)
         && w * h <= 4096 * 2160 && w.is_multiple_of(2) && h.is_multiple_of(2),
@@ -250,7 +265,7 @@ fn requested_geometry(mode: &RequestedMode) -> Result<AppliedDisplay> {
     ensure!((1..=w).contains(&pw) && (1..=h).contains(&ph)
         && ((w == pw && h == ph) || (w == 2 * pw && h == 2 * ph)),
         "virtual display requires an exact 1x or 2x mode");
-    Ok(AppliedDisplay { pixels: (w as u16, h as u16), points: (pw as u16, ph as u16), scale: mode.scale() })
+    Ok(AppliedDisplay { pixels: (w as u16, h as u16), points: (pw as u16, ph as u16), scale: f64::from(w) / f64::from(pw) })
 }
 
 impl DisplayControl for VirtualModes {
@@ -263,35 +278,26 @@ impl DisplayControl for VirtualModes {
             .context("no preferred virtual display mode")?;
         let applied = requested_geometry(mode)?;
         let mut sessions = self.sessions.lock().unwrap();
-        let Some(display) = sessions.get_mut(&session) else {
-            sessions.insert(session, VirtualDisplay::new(applied)?);
-            return Ok(Some(applied));
-        };
-        let previous = display.mode;
-        if previous == applied {
-            return Ok(Some(applied));
-        }
-        if previous.scale == applied.scale && display.apply(applied).is_ok() {
-            return Ok(Some(applied));
-        }
-
-        // Older WindowServer versions can retain the first backing scale or mode
-        // table. Release the old output before creating another: a headless
-        // Intel host may support only one virtual output at a time.
-        drop(sessions.remove(&session));
-        match VirtualDisplay::new(applied) {
-            Ok(replacement) => {
-                sessions.insert(session, replacement);
+        if let Some(display) = sessions.get_mut(&session) {
+            if display.mode != applied {
+                let result = if display.mode.scale == applied.scale {
+                    display.apply_or_read_back(applied)
+                } else {
+                    // Keep the existing output across a backing-scale change
+                    // on WindowServer versions that cannot switch it safely.
+                    display.read_back().map(|mode| { display.mode = mode; })
+                };
+                if let Err(error) = result {
+                    drop(sessions.remove(&session));
+                    return Err(error);
+                }
             }
-            Err(error) => {
-                warn!(session, "virtual display mode replacement failed: {error:#}");
-                let original = VirtualDisplay::new(previous)
-                    .context("could not recover the previous virtual display mode")?;
-                sessions.insert(session, original);
-                return Ok(Some(previous));
-            }
+            return Ok(Some(display.mode));
         }
-        Ok(Some(applied))
+        let display = VirtualDisplay::new(applied)?;
+        let actual = display.mode;
+        sessions.insert(session, display);
+        Ok(Some(actual))
     }
 
     fn restore(&self, session: SessionId) -> Result<()> {

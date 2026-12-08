@@ -111,6 +111,24 @@ int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scal
     }
 }
 
+// Read back the mode of the display owned by this handle. Never substitute
+// CGMainDisplayID or advertise a mode that WindowServer did not activate.
+int ws_virtual_current(void *handle, uint32_t geometry[4]) {
+    @autoreleasepool {
+        WSVirtualDisplay *display = (__bridge WSVirtualDisplay *)handle;
+        CGDirectDisplayID id = display.displayID;
+        if (!CGDisplayIsActive(id) || CGDisplayIsInMirrorSet(id)) return 0;
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
+        if (!mode) return 0;
+        geometry[0] = (uint32_t)CGDisplayModeGetPixelWidth(mode);
+        geometry[1] = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+        geometry[2] = (uint32_t)CGDisplayModeGetWidth(mode);
+        geometry[3] = (uint32_t)CGDisplayModeGetHeight(mode);
+        CGDisplayModeRelease(mode);
+        return 1;
+    }
+}
+
 void ws_virtual_destroy(void *handle) {
     @autoreleasepool {
         WSVirtualDisplay *display = CFBridgingRelease(handle);
