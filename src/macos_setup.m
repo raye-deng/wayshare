@@ -50,7 +50,7 @@ static NSWindow *makeWindow(NSString *name, NSStackView *content) {
     return window;
 }
 
-@interface WayshareController : NSObject <NSApplicationDelegate>
+@interface WayshareController : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property(nonatomic, strong) NSStatusItem *item;
 @property(nonatomic, strong) NSMenuItem *summary;
 @property(nonatomic, strong) NSMenuItem *ports;
@@ -269,6 +269,12 @@ static NSWindow *makeWindow(NSString *name, NSStackView *content) {
         self.username = [NSTextField textFieldWithString:@""];
         self.password = [[NSSecureTextField alloc] init];
         self.confirmation = [[NSSecureTextField alloc] init];
+        for (NSSecureTextField *field in @[self.password, self.confirmation]) {
+            field.editable = YES;
+            field.selectable = YES;
+            field.bezeled = YES;
+            field.drawsBackground = YES;
+        }
         self.password.placeholderString = @"至少 8 个字符";
         self.username.accessibilityLabel = @"用户名";
         self.password.accessibilityLabel = @"新密码";
@@ -292,6 +298,7 @@ static NSWindow *makeWindow(NSString *name, NSStackView *content) {
         }
         [fields addObjectsFromArray:@[self.accountMessage, buttons]];
         self.account = makeWindow(@"Wayshare · 连接凭据", stack(NSUserInterfaceLayoutOrientationVertical, fields, 9));
+        self.account.delegate = self;
         self.username.nextKeyView = self.password;
         self.password.nextKeyView = self.confirmation;
         self.confirmation.nextKeyView = save;
@@ -304,6 +311,13 @@ static NSWindow *makeWindow(NSString *name, NSStackView *content) {
     [NSApp activateIgnoringOtherApps:YES];
     [self.account makeKeyAndOrderFront:nil];
     [self.account makeFirstResponder:self.username];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    if (notification.object == self.account) {
+        self.password.stringValue = @"";
+        self.confirmation.stringValue = @"";
+    }
 }
 
 - (void)cancelAccount:(id)sender {
@@ -350,7 +364,7 @@ void ws_setup_run(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        WayshareController *controller = [[WayshareController alloc] init];
+        __attribute__((objc_precise_lifetime)) WayshareController *controller = [[WayshareController alloc] init];
         app.delegate = controller;
         [app run];
         app.delegate = nil;
