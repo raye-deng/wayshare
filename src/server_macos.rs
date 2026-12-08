@@ -39,7 +39,7 @@ unsafe extern "C" {
     fn ws_screen_allowed() -> c_int;
     fn ws_input_allowed() -> c_int;
     fn ws_virtual_create(serial: u32, id: *mut u32) -> *mut c_void;
-    fn ws_virtual_mode(handle: *mut c_void, width: u32, height: u32, scale: u32) -> c_int;
+    fn ws_virtual_mode(handle: *mut c_void, width: u32, height: u32, scale: u32, old_width: u32, old_height: u32) -> c_int;
     fn ws_virtual_destroy(handle: *mut c_void);
     fn ws_virtual_current(handle: *mut c_void, geometry: *mut u32) -> c_int;
     fn ws_display() -> u32;
@@ -202,14 +202,14 @@ impl VirtualDisplay {
         let handle = NonNull::new(unsafe { ws_virtual_create(rand::random::<u32>() | 1, &mut id) })
             .context("CoreGraphics could not create a virtual display")?;
         let mut display = Self { handle, id, mode };
-        display.apply_or_read_back(mode)?;
+        display.apply_or_read_back(mode, (0, 0))?;
         info!(display_id = id, mode = ?display.mode, "created independent macOS virtual display");
         Ok(display)
     }
 
-    fn apply_or_read_back(&mut self, requested: AppliedDisplay) -> Result<()> {
+    fn apply_or_read_back(&mut self, requested: AppliedDisplay, previous: Extent) -> Result<()> {
         let switched = unsafe {
-            ws_virtual_mode(self.handle.as_ptr(), requested.points.0.into(), requested.points.1.into(), requested.scale as u32)
+            ws_virtual_mode(self.handle.as_ptr(), requested.points.0.into(), requested.points.1.into(), requested.scale as u32, previous.0.into(), previous.1.into())
         } != 0;
         let mode = if switched { requested } else { self.read_back()? };
         if mode != requested {
@@ -281,7 +281,7 @@ impl DisplayControl for VirtualModes {
         if let Some(display) = sessions.get_mut(&session) {
             if display.mode != applied {
                 let result = if display.mode.scale == applied.scale {
-                    display.apply_or_read_back(applied)
+                    display.apply_or_read_back(applied, display.mode.points)
                 } else {
                     // Keep the existing output across a backing-scale change
                     // on WindowServer versions that cannot switch it safely.

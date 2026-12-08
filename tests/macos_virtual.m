@@ -5,7 +5,8 @@
 #include <stdlib.h>
 
 extern void *ws_virtual_create(uint32_t serial, uint32_t *displayID);
-extern int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scale);
+extern int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scale, uint32_t oldWidth, uint32_t oldHeight);
+extern int ws_virtual_current(void *handle, uint32_t geometry[4]);
 extern void ws_virtual_destroy(void *handle);
 
 static BOOL active(CGDirectDisplayID id) {
@@ -16,8 +17,11 @@ static BOOL active(CGDirectDisplayID id) {
     return NO;
 }
 
-static BOOL check(void *handle, CGDirectDisplayID id, uint32_t width, uint32_t height, uint32_t scale) {
-    if (!ws_virtual_mode(handle, width, height, scale)) return NO;
+static BOOL check(void *handle, CGDirectDisplayID id, uint32_t width, uint32_t height, uint32_t scale, uint32_t oldWidth, uint32_t oldHeight) {
+    if (!ws_virtual_mode(handle, width, height, scale, oldWidth, oldHeight)) return NO;
+    uint32_t actual[4];
+    if (!ws_virtual_current(handle, actual) || actual[0] != width * scale ||
+        actual[1] != height * scale || actual[2] != width || actual[3] != height) return NO;
     CGRect bounds = CGDisplayBounds(id);
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
     CGImageRef image = CGDisplayCreateImage(id);
@@ -43,8 +47,9 @@ int main(void) {
         BOOL physical = before && model != 0x76697274;
         void *handle = ws_virtual_create(arc4random() | 1, &id);
         if (!handle) return 1;
-        BOOL ok = id != before && check(handle, id, 1280, 720, 2) &&
-            check(handle, id, 1327, 862, 2);
+        BOOL ok = id != before && check(handle, id, 1327, 862, 2, 0, 0) &&
+            check(handle, id, 1032, 912, 2, 1327, 862) &&
+            check(handle, id, 1327, 862, 2, 1032, 912);
         BOOL kept = !physical || active(before);
         ws_virtual_destroy(handle);
         for (int i = 0; i < 100 && active(id); ++i) {

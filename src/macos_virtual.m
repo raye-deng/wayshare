@@ -61,7 +61,7 @@ static BOOL matches(CGDisplayModeRef mode, uint32_t width, uint32_t height, uint
         CGDisplayModeGetPixelHeight(mode) == height * scale;
 }
 
-int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scale) {
+int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scale, uint32_t oldWidth, uint32_t oldHeight) {
     @autoreleasepool {
         WSVirtualDisplay *display = (__bridge WSVirtualDisplay *)handle;
         WSVirtualSettings *settings = [NSClassFromString(@"CGVirtualDisplaySettings") new];
@@ -72,14 +72,23 @@ int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scal
         WSVirtualMode *mode = [[modeClass alloc] initWithWidth:width height:height refreshRate:60.0];
         if (!mode) return 0;
         settings.hiDPI = scale == 2;
-        settings.modes = @[mode];
+        CGDirectDisplayID id = display.displayID;
+        NSMutableArray *modesToPublish = [NSMutableArray arrayWithObject:mode];
+        if (oldWidth >= 2 && oldHeight >= 2 && (oldWidth != width || oldHeight != height)) {
+            WSVirtualMode *retained = [[modeClass alloc]
+                initWithWidth:oldWidth height:oldHeight refreshRate:60.0];
+            if (retained) [modesToPublish addObject:retained];
+        }
+        // Keep the current mode valid until Quartz selects the new one.
+        settings.modes = modesToPublish;
         if (![display applySettings:settings]) {
             fprintf(stderr, "virtual display %u rejected applying %ux%u @%ux\n",
                 display.displayID, width, height, scale);
             return 0;
         }
 
-        CGDirectDisplayID id = display.displayID;
+        CGError lastSetError = kCGErrorSuccess;
+        BOOL foundCandidate = NO;
         for (int attempt = 0; attempt < 20; ++attempt) {
             CGDisplayModeRef current = CGDisplayCopyDisplayMode(id);
             BOOL selected = matches(current, width, height, scale);
@@ -92,7 +101,20 @@ int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scal
                     for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
                         CGDisplayModeRef candidate = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
                         if (matches(candidate, width, height, scale)) {
-                            CGDisplaySetDisplayMode(id, candidate, NULL);
+                            foundCandidate = YES;
+                            lastSetError = CGDisplaySetDisplayMode(id, candidate, NULL);
+                            if (lastSetError != kCGErrorSuccess) {
+                                CGDisplayConfigRef configuration = NULL;
+                                lastSetError = CGBeginDisplayConfiguration(&configuration);
+                                if (lastSetError == kCGErrorSuccess) {
+                                    lastSetError = CGConfigureDisplayWithDisplayMode(configuration, id, candidate, NULL);
+                                    if (lastSetError == kCGErrorSuccess) {
+                                        lastSetError = CGCompleteDisplayConfiguration(configuration, kCGConfigureForSession);
+                                    } else {
+                                        CGCancelDisplayConfiguration(configuration);
+                                    }
+                                }
+                            }
                             break;
                         }
                     }
@@ -102,10 +124,10 @@ int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scal
             [NSThread sleepForTimeInterval:0.025];
         }
         CGDisplayModeRef last = CGDisplayCopyDisplayMode(id);
-        fprintf(stderr, "virtual display %u requested %ux%u @%ux, got %zux%zu (%zux%zu pixels)\n",
+        fprintf(stderr, "virtual display %u requested %ux%u @%ux, got %zux%zu (%zux%zu pixels), candidate=%d set_error=%d\n",
             id, width, height, scale, last ? CGDisplayModeGetWidth(last) : 0,
             last ? CGDisplayModeGetHeight(last) : 0, last ? CGDisplayModeGetPixelWidth(last) : 0,
-            last ? CGDisplayModeGetPixelHeight(last) : 0);
+            last ? CGDisplayModeGetPixelHeight(last) : 0, foundCandidate, lastSetError);
         if (last) CGDisplayModeRelease(last);
         return 0;
     }
