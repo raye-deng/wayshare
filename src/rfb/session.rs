@@ -787,6 +787,10 @@ impl Session {
                 );
                 match blocking(|| hp.configure(self.id, self.peer, config)) {
                     Ok(Some(answer)) => {
+                        if let Some(target) = self.cfg.display.as_ref().and_then(|d| d.capture_target(self.id)) {
+                            self.source.set_capture_target(target);
+                            self.input.set_capture_target(target);
+                        }
                         self.media_active = true;
                         self.hp_restarting = false;
                         if let Some(display) = answer.display

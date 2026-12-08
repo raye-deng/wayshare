@@ -354,7 +354,7 @@ async fn run(s: Settings) -> Result<()> {
         cfg.frame_source = display.capture_factory(virtual_output);
         cfg.cursor_source = wayshare::server_macos::cursor_factory();
         if s.input.enabled {
-            cfg.input = Some(display.input_factory()?);
+            cfg.input = Some(display.input_factory(virtual_output)?);
         }
         if virtual_output {
             let modes = Arc::new(wayshare::server_macos::VirtualModes::new(display));

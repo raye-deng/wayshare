@@ -103,10 +103,10 @@ impl Display {
         })
     }
 
-    pub fn input_factory(self) -> Result<InputFactory> {
+    pub fn input_factory(self, virtual_only: bool) -> Result<InputFactory> {
         ensure!(unsafe { ws_input_allowed() } != 0, "grant Accessibility access to wayshare");
         Ok(Arc::new(move |w, h| Ok(Box::new(Input {
-            display: self,
+            display: if virtual_only { Display { id: 0, ..self } } else { self },
             width: w,
             height: h,
             position: (0, 0),
@@ -254,12 +254,6 @@ fn requested_geometry(mode: &RequestedMode) -> Result<AppliedDisplay> {
 }
 
 impl DisplayControl for VirtualModes {
-    fn session_started(&self, session: SessionId) -> Result<()> {
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.insert(session, VirtualDisplay::new(self.initial)?);
-        Ok(())
-    }
-
     fn capture_target(&self, session: SessionId) -> Option<u32> {
         self.target(session).map(|(id, _)| id)
     }
@@ -269,28 +263,33 @@ impl DisplayControl for VirtualModes {
             .context("no preferred virtual display mode")?;
         let applied = requested_geometry(mode)?;
         let mut sessions = self.sessions.lock().unwrap();
-        let display = sessions.get_mut(&session).context("no session virtual display")?;
+        let Some(display) = sessions.get_mut(&session) else {
+            sessions.insert(session, VirtualDisplay::new(applied)?);
+            return Ok(Some(applied));
+        };
         let previous = display.mode;
-        if previous.scale != applied.scale {
-            // macOS 14.0 does not reliably update the backing scale in place.
-            *display = VirtualDisplay::new(applied)?;
+        if previous == applied {
             return Ok(Some(applied));
         }
-        if previous != applied && let Err(error) = display.apply(applied) {
-            // Older WindowServer versions can retain the initial mode table.
-            // Start a fresh display in the requested mode before releasing the old one.
-            match VirtualDisplay::new(applied) {
-                Ok(replacement) => {
-                    *display = replacement;
-                    return Ok(Some(applied));
-                }
-                Err(recreate) => warn!(session, "could not recreate virtual display: {recreate:#}"),
+        if previous.scale == applied.scale && display.apply(applied).is_ok() {
+            return Ok(Some(applied));
+        }
+
+        // Older WindowServer versions can retain the first backing scale or mode
+        // table. Release the old output before creating another: a headless
+        // Intel host may support only one virtual output at a time.
+        drop(sessions.remove(&session));
+        match VirtualDisplay::new(applied) {
+            Ok(replacement) => {
+                sessions.insert(session, replacement);
             }
-            if display.apply(previous).is_err() {
-                sessions.remove(&session);
-                warn!(session, "virtual display could not restore its previous mode");
+            Err(error) => {
+                warn!(session, "virtual display mode replacement failed: {error:#}");
+                let original = VirtualDisplay::new(previous)
+                    .context("could not recover the previous virtual display mode")?;
+                sessions.insert(session, original);
+                return Ok(Some(previous));
             }
-            return Err(error);
         }
         Ok(Some(applied))
     }
@@ -320,6 +319,7 @@ impl Input {
 
 impl InputSink for Input {
     fn key(&mut self, down: bool, keysym: u32, mac_keycode: Option<u16>) -> Result<()> {
+        if self.display.id == 0 { return Ok(()); }
         // Apple input normally includes the hardware code. Some clients send only
         // a keysym for navigation and unmodified US keyboard input.
         let code = mac_keycode.filter(|c| *c <= 127).or_else(|| {
@@ -340,6 +340,7 @@ impl InputSink for Input {
         Ok(())
     }
     fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Result<()> {
+        if self.display.id == 0 { return Ok(()); }
         self.position = (x, y);
         self.post_pointer(buttons & 7);
         self.buttons = buttons & 7;
@@ -348,6 +349,7 @@ impl InputSink for Input {
         Ok(())
     }
     fn scroll(&mut self, ev: &ScrollEvent) -> Result<()> {
+        if self.display.id == 0 { return Ok(()); }
         unsafe { ws_scroll(ev.lines_x.into(), ev.lines_y.into()) };
         Ok(())
     }
@@ -469,7 +471,14 @@ impl HpBackend for MacHp {
         ensure!(!slot.as_ref().is_some_and(|s| s.owner != owner && s.running()), "media is in use");
         let video_offer = Offer::parse(&config.video1.offer).context("video media offer")?;
         let audio_offer = Offer::parse(&config.audio.offer).context("audio media offer")?;
-        let (id, applied) = self.modes.target(owner).context("no active virtual display for HEVC")?;
+        let (id, applied) = {
+            let mut sessions = self.modes.sessions.lock().unwrap();
+            if let std::collections::hash_map::Entry::Vacant(entry) = sessions.entry(owner) {
+                entry.insert(VirtualDisplay::new(self.modes.initial)?);
+            }
+            let display = &sessions[&owner];
+            (display.id, display.mode)
+        };
         let (w, h) = applied.pixels;
         let params = |ssrc| AnswerParams { ssrc, local: None, stream_size: (w.into(), h.into()) };
         let video = negotiation::answer_macos_video(&video_offer, &params(rand::random()))?;

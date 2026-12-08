@@ -113,6 +113,19 @@ int ws_virtual_mode(void *handle, uint32_t width, uint32_t height, uint32_t scal
 
 void ws_virtual_destroy(void *handle) {
     @autoreleasepool {
-        (void)CFBridgingRelease(handle);
+        WSVirtualDisplay *display = CFBridgingRelease(handle);
+        CGDirectDisplayID id = display.displayID;
+        display = nil;
+        // Wait for the old display to leave the active set before a replacement.
+        // CGDisplayIsOnline does not return a reliable boolean for stale IDs.
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            CGDirectDisplayID ids[32];
+            uint32_t count = 0;
+            if (CGGetActiveDisplayList(32, ids, &count) != kCGErrorSuccess) break;
+            BOOL found = NO;
+            for (uint32_t i = 0; i < count; ++i) if (ids[i] == id) found = YES;
+            if (!found) break;
+            [NSThread sleepForTimeInterval:0.025];
+        }
     }
 }
