@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use tracing::{info, warn};
 
 use crate::{
+    audio::macos::AudioParams,
     display::apple::{DisplayRequest, RequestedMode},
     hp::{
         negotiation::{self, Answer, AnswerParams, Offer},
@@ -30,10 +31,11 @@ use crate::{
         media::{HpBackend, KEY_LEN, MediaAnswer, MediaPorts, MediaStreamConfig},
         session::canonical_ip,
     },
-    source::{Frame, FrameSource, FrameSourceFactory},
+    source::{CursorImage, CursorSource, CursorSourceFactory, Frame, FrameSource, FrameSourceFactory},
 };
 
 unsafe extern "C" {
+    fn ws_macos_arrow(pixels: *mut u32, count: usize, geometry: *mut u16) -> c_int;
     fn ws_screen_allowed() -> c_int;
     fn ws_input_allowed() -> c_int;
     fn ws_display() -> u32;
@@ -99,6 +101,28 @@ impl Display {
             keys: BTreeSet::new(),
         }))))
     }
+}
+
+pub fn cursor_factory() -> CursorSourceFactory {
+    // Run AppKit once on the service's main thread, before serving clients.
+    let mut pixels = vec![0u32; 64 * 64];
+    let mut geometry = [0u16; 4];
+    let ok = unsafe { ws_macos_arrow(pixels.as_mut_ptr(), pixels.len(), geometry.as_mut_ptr()) };
+    let [width, height, x, y] = geometry;
+    let cursor = if ok != 0 {
+        pixels.truncate(usize::from(width) * usize::from(height));
+        Some(Arc::new(CursorImage { serial: 1, width, height, hotspot: (x, y), pixels }))
+    } else {
+        warn!("system arrow unavailable");
+        None
+    };
+    Arc::new(move || Box::new(MacArrow(cursor.clone())))
+}
+
+struct MacArrow(Option<Arc<CursorImage>>);
+impl CursorSource for MacArrow {
+    fn image(&self) -> Option<&CursorImage> { self.0.as_deref() }
+    fn position(&self) -> Option<(u16, u16)> { None }
 }
 
 struct Capture {
@@ -266,6 +290,7 @@ impl Drop for Encoder {
 pub struct MacHp {
     display: Display,
     modes: Arc<MirrorModes>,
+    audio: bool,
     bind: SocketAddr,
     bitrate: i32,
     slot: Mutex<Option<Media>>,
@@ -276,6 +301,7 @@ struct Media {
     stop: Arc<AtomicBool>,
     start: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    audio_worker: Option<JoinHandle<()>>,
 }
 
 impl Media {
@@ -286,22 +312,25 @@ impl Drop for Media {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() { let _ = handle.join(); }
+        if let Some(handle) = self.audio_worker.take() { let _ = handle.join(); }
     }
 }
 
 impl MacHp {
-    pub fn new(display: Display, modes: Arc<MirrorModes>, ip: IpAddr, port: u16, bitrate: Option<u64>) -> Result<Self> {
+    pub fn new(display: Display, modes: Arc<MirrorModes>, ip: IpAddr, port: u16, bitrate: Option<u64>, audio: bool) -> Result<Self> {
         ensure!(port != 0 && port < 65534, "invalid HP port");
         let bitrate = bitrate.unwrap_or(4_000_000).clamp(200_000, 25_000_000) as i32;
         Encoder::new(display.extent, bitrate)?;
-        Ok(Self { display, modes, bind: SocketAddr::new(ip, port), bitrate, slot: Mutex::new(None) })
+        Ok(Self { display, modes, audio, bind: SocketAddr::new(ip, port), bitrate, slot: Mutex::new(None) })
     }
 }
 
 impl HpBackend for MacHp {
     fn ports(&self) -> MediaPorts {
         MediaPorts {
-            flags: 0, audio_port: self.bind.port() + 2, audio_flags: 1,
+            flags: 0,
+            audio_port: if self.audio { self.bind.port() + 2 } else { 0 },
+            audio_flags: u16::from(self.audio),
             video1_port: self.bind.port(), video1_flags: 1, video2_port: 0, video2_flags: 0,
         }
     }
@@ -341,7 +370,29 @@ impl HpBackend for MacHp {
                 warn!("macOS High Performance media stopped: {e:#}");
             }
         })?;
-        *slot = Some(Media { owner, start, stop, handle: Some(handle) });
+        let audio_worker = if self.audio && audio_offer.mode == negotiation::MODE_AUDIO {
+            let port = self.bind.port() + 2;
+            let audio_params = AudioParams {
+                display: self.display.id,
+                local: SocketAddr::new(self.bind.ip(), port),
+                peer: SocketAddr::new(canonical_ip(peer.ip()), port),
+                ssrc: audio.ssrc,
+                remote_ssrc: audio.remote_ssrc,
+                payload_type: audio.payload_type,
+                send_key: config.audio.key_server_to_viewer,
+                receive_key: config.audio.key_viewer_to_server,
+            };
+            match audio_params.spawn(start.clone(), stop.clone()) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    warn!("macOS system audio unavailable; video continues: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        *slot = Some(Media { owner, start, stop, handle: Some(handle), audio_worker });
         Ok(Some(MediaAnswer {
             display: Some(applied),
             flags: 1, audio: audio.bytes, video1: video.bytes, video2: vec![],
@@ -349,7 +400,7 @@ impl HpBackend for MacHp {
     }
     fn answer_sent(&self, owner: SessionId) {
         if let Some(m) = self.slot.lock().unwrap().as_ref().filter(|m| m.owner == owner) {
-            m.start.store(true, Ordering::Relaxed);
+            m.start.store(true, Ordering::Release);
         }
     }
     fn active(&self, owner: SessionId) -> bool {

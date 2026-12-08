@@ -351,6 +351,7 @@ async fn run(s: Settings) -> Result<()> {
         cfg.stream_encryption = true;
         let display = wayshare::server_macos::Display::primary()?;
         cfg.frame_source = display.capture_factory();
+        cfg.cursor_source = wayshare::server_macos::cursor_factory();
         if s.input.enabled {
             cfg.input = Some(display.input_factory()?);
         }
@@ -358,7 +359,7 @@ async fn run(s: Settings) -> Result<()> {
             let modes = Arc::new(wayshare::server_macos::MirrorModes::default());
             cfg.display = Some(modes.clone());
             cfg.hp = Some(Arc::new(wayshare::server_macos::MacHp::new(
-                display, modes, s.listen.ip(), s.hp.port, s.hp.bitrate,
+                display, modes, s.listen.ip(), s.hp.port, s.hp.bitrate, s.hp.audio,
             )?));
         }
     }

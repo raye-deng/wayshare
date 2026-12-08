@@ -63,8 +63,14 @@ impl AudioPacketizer {
     /// A frame that is not sent (silence suppression): the clock advances and the next packet
     /// starts a new talkspurt.
     pub fn skip_frame(&mut self) {
-        self.ts = self.ts.wrapping_add(SAMPLES_PER_FRAME);
-        self.talkspurt = true;
+        self.skip_frames(1);
+    }
+
+    pub fn skip_frames(&mut self, count: u32) {
+        if count != 0 {
+            self.ts = self.ts.wrapping_add(SAMPLES_PER_FRAME.wrapping_mul(count));
+            self.talkspurt = true;
+        }
     }
 }
 

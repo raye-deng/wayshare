@@ -4,6 +4,8 @@
 pub mod capture;
 #[cfg(target_os = "linux")]
 pub mod fdk;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 pub mod rtp;
 #[cfg(target_os = "linux")]
 pub mod sender;
