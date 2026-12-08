@@ -1,21 +1,23 @@
-//! Interactive setup for the installed preview bundle. LaunchAgent invocations pass
-//! an explicit config path and never enter this UI.
+//! AppKit controller for the managed macOS preview bundle.
 use std::{
     env,
-    ffi::{CString, c_char, c_int, c_uint},
+    ffi::{CStr, c_char, c_int, c_uint},
+    fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{Settings, VerifierRecord};
+use crate::{Settings, VerifierRecord, srp};
 
 const LABEL: &str = "cn.makesall.wayshare-preview";
 
 unsafe extern "C" {
     fn ws_setup_uid() -> c_uint;
-    fn ws_setup_step(config: *const c_char, input_needed: c_int, ready: c_int, service: *const c_char) -> c_int;
+    fn ws_setup_run();
 }
 
 pub fn opened_for_setup() -> bool {
@@ -26,47 +28,139 @@ pub fn opened_for_setup() -> bool {
             .is_some_and(|ext| ext == "app")
 }
 
-fn inspect(config: &Path) -> (String, bool, bool) {
-    let Ok(settings) = Settings::load(Some(config)) else {
-        return (format!("配置：缺失、无法读取或格式有误\n{}", config.display()), true, false);
-    };
-    let input = settings.input.enabled;
-    let hp = settings.hp.enabled && settings.dev.hp_stub_dir.is_none() && !settings.dev.test_pattern;
-    let srp = settings.dev.dh_username.is_none()
-        && settings.srp_path().and_then(|p| VerifierRecord::load(&p)).is_ok();
-    let valid = hp && srp && settings.output.is_none();
-    let auth = if srp { "凭据文件可读，尚未验证 MOOR 密码" } else { "需要有效的 SRP 凭据文件" };
-    let media = if hp { format!("已配置 UDP {}", settings.hp.port) } else { "实际屏幕的高性能模式未启用".to_string() };
-    let display = if settings.output.is_some() { "\n显示器：当前配置指定了仅 Linux 支持的 output" } else { "" };
-    (format!("配置：TCP {}\n高性能共享：{media}\n登录：{auth}{display}", settings.listen.port()), input, valid)
+pub fn run() -> Result<()> {
+    // AppKit retains the controller and runs its event loop on the main thread.
+    unsafe { ws_setup_run() };
+    Ok(())
 }
 
-pub fn run() -> Result<()> {
+fn settings() -> Result<Settings> {
     let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
-    let config = home.join(".config/wayshare-preview/config.toml");
-    // getuid has no preconditions and identifies the current login user.
-    let target = format!("gui/{}/{LABEL}", unsafe { ws_setup_uid() });
-    let mut service_note = "";
-    loop {
-        let (summary, input, ready) = inspect(&config);
-        let summary = CString::new(summary)?;
-        let note = CString::new(service_note)?;
-        // The AppKit call runs on main and borrows these strings only until it returns.
-        match unsafe { ws_setup_step(summary.as_ptr(), input.into(), (ready && service_note.is_empty()).into(), note.as_ptr()) } {
-            1 => { service_note = ""; }
-            2 => {
-                service_note = match start_service(&target) {
-                    Ok(()) => "\n已请求启动服务。实际连接请用 MOOR 验证。",
-                    Err(_) => "\n启动请求失败。请检查 LaunchAgent，或重新检查后再试。",
-                };
-            }
-            _ => return Ok(()),
-        }
+    Settings::load(Some(&home.join(".config/wayshare-preview/config.toml")))
+}
+
+fn target() -> String {
+    format!("gui/{}/{LABEL}", unsafe { ws_setup_uid() })
+}
+
+enum Service {
+    Missing,
+    Stopped,
+    Starting,
+    Listening,
+}
+
+fn service(port: u16) -> Service {
+    let Ok(output) = Command::new("/bin/launchctl").args(["print", &target()]).output() else {
+        return Service::Missing;
+    };
+    if !output.status.success() {
+        return Service::Missing;
+    }
+    let job = String::from_utf8_lossy(&output.stdout);
+    let pid = job.lines().find_map(|line| line.trim().strip_prefix("pid = "))
+        .and_then(|v| v.parse::<u32>().ok());
+    let Some(pid) = pid else { return Service::Stopped };
+    if port != 0 && Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-p", &pid.to_string(), &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    {
+        Service::Listening
+    } else {
+        Service::Starting
     }
 }
 
-fn start_service(target: &str) -> Result<()> {
-    let status = Command::new("/bin/launchctl").args(["kickstart", target]).status()?;
-    ensure!(status.success(), "could not start the preview LaunchAgent");
-    Ok(())
+// The buffers are fixed by the matching AppKit declaration and live for this call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ws_state(info: *mut u16, user: *mut c_char) {
+    let info = unsafe { &mut *info.cast::<[u16; 5]>() };
+    let user = unsafe { &mut *user.cast::<[u8; 65]>() };
+    let mut name = String::new();
+    let mut ready = false;
+    let (mut input, mut port, mut udp) = (true, 0, 0);
+    if let Ok(s) = settings() {
+        (input, port, udp) = (s.input.enabled, s.listen.port(), s.hp.port);
+        let config_ok = s.output.is_none() && s.dev.dh_username.is_none()
+            && !s.dev.test_pattern && s.dev.hp_stub_dir.is_none() && s.hp.enabled;
+        if let Ok(verifier) = s.srp_path().and_then(|p| VerifierRecord::load(&p)) {
+            name = verifier.username;
+            ready = config_ok;
+        }
+    }
+    let state = match service(port) {
+        Service::Missing => 0,
+        Service::Stopped => 1,
+        Service::Starting => 2,
+        Service::Listening => 3,
+    };
+    *info = [state, u16::from(ready), u16::from(input), port, udp];
+    *user = [0; 65];
+    if name.len() <= 64 {
+        user[..name.len()].copy_from_slice(name.as_bytes());
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ws_control(action: c_int) -> c_int {
+    let target = target();
+    let args = match action {
+        0 => vec!["kill", "SIGTERM", &target],
+        1 => vec!["kickstart", &target],
+        2 => vec!["kickstart", "-k", &target],
+        _ => return 0,
+    };
+    c_int::from(Command::new("/bin/launchctl").args(args)
+        .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
+}
+
+fn valid_user(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn save_verifier(path: &Path, record: &VerifierRecord) -> Result<()> {
+    let parent = path.parent().context("missing SRP directory")?;
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".wayshare-srp-{:016x}", rand::random::<u64>()));
+    let mut out = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&temp)?;
+    let result = (|| -> std::io::Result<()> {
+        out.write_all(record.to_text().as_bytes())?;
+        out.sync_all()?;
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(temp); }
+    Ok(result?)
+}
+
+fn save_credentials(user: &str, pw: &[u8], confirmation: &[u8]) -> Result<()> {
+    ensure!(valid_user(user), "invalid username");
+    ensure!(std::str::from_utf8(pw)?.chars().count() >= 8 && pw.len() <= 256 && pw == confirmation, "invalid password");
+    let path = settings()?.srp_path()?;
+    save_verifier(&path, &VerifierRecord::generate(user, pw, srp::DEFAULT_ITERATIONS))
+}
+
+// AppKit retains the three strings only until this call returns. Nothing is logged.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ws_save_credentials(user: *const c_char, pw: *const c_char, confirmation: *const c_char) -> c_int {
+    if user.is_null() || pw.is_null() || confirmation.is_null() {
+        return 0;
+    }
+    let Ok(user) = (unsafe { CStr::from_ptr(user) }).to_str() else { return 0 };
+    let pw = unsafe { CStr::from_ptr(pw) }.to_bytes();
+    let confirmation = unsafe { CStr::from_ptr(confirmation) }.to_bytes();
+    c_int::from(save_credentials(user, pw, confirmation).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_moor_user_names_without_allowing_verifier_field_injection() {
+        assert!(valid_user("raye.deng"));
+        for value in ["", "bad=user", "bad\nsalt", "bad user", "中文"] {
+            assert!(!valid_user(value));
+        }
+    }
 }
