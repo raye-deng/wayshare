@@ -279,6 +279,9 @@ impl Session {
                     .unwrap_or(ENC_RAW);
                 self.encodings = list;
                 debug!(encoding = self.encoding, "selected encoding");
+                if self.display_applied.is_some() {
+                    self.sync_size().await?;
+                }
                 self.offer_media_stream().await?;
             }
             ClientMessage::FramebufferUpdateRequest {
@@ -432,6 +435,9 @@ impl Session {
                 match resized {
                     Some(applied) if applied.pixels != self.fb_size => {
                         self.display_applied = Some(applied);
+                        if self.source.set_mirrored_extent(applied.pixels.0, applied.pixels.1) {
+                            self.sync_size().await?;
+                        }
                     }
                     Some(applied) => self.send_display_info(applied).await?,
                     None => {
@@ -1616,6 +1622,49 @@ mod tests {
         fn restore(&self, _: SessionId) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mirror_announces_requested_size_before_starting_hp() {
+        use crate::source::{Frame, FrameSource};
+        struct Mirror(Frame);
+        impl FrameSource for Mirror {
+            fn size(&self) -> (u16, u16) { (self.0.width, self.0.height) }
+            fn advance(&mut self) -> bool { false }
+            fn frame(&self) -> &Frame { &self.0 }
+            fn set_mirrored_extent(&mut self, width: u16, height: u16) -> bool {
+                self.0.width = width;
+                self.0.height = height;
+                self.0.pixels.resize(usize::from(width) * usize::from(height), 0);
+                true
+            }
+        }
+        let mut cfg = test_config();
+        cfg.display = Some(Arc::new(ResizingDisplay));
+        cfg.frame_source = Arc::new(|| Ok(Box::new(Mirror(Frame {
+            width: 64, height: 48, pixels: vec![0; 64 * 48],
+        }))));
+        cfg.hp = Some(Arc::new(ActiveHp::new(Arc::default())));
+        let ports = media::ports_update(&cfg.hp.as_ref().unwrap().ports());
+        let (mut client, server) = start(cfg).await.unwrap();
+        // MOOR sends the requested display before declaring its encodings.
+        let mut msgs = include_bytes!("../../tests/fixtures/msg29-0.bin").to_vec();
+        msgs.extend_from_slice(&[2, 0, 0, 3]);
+        for encoding in [ENC_MEDIA_STREAM, ENC_DESKTOP_SIZE, pseudo::ENC_DISPLAY_INFO] {
+            msgs.extend_from_slice(&encoding.to_be_bytes());
+        }
+        client.write_all(&msgs).await.unwrap();
+        let got = read_until(&mut client, "HP ports", |got| has_seq(got, &ports)).await;
+        let size = pseudo::desktop_size(80, 48);
+        let geometry = apple::encode_display_info(40, 24, 0, &[apple::DisplayInfoEntry {
+            display_id: 1, pixel_width: 80, pixel_height: 48,
+        }]);
+        let geometry = pseudo::single_rect(0, 0, 80, 48, pseudo::ENC_DISPLAY_INFO, &geometry);
+        let find = |bytes: &[u8]| got.windows(bytes.len()).position(|window| window == bytes).unwrap();
+        assert!(find(&size) < find(&geometry));
+        assert!(find(&geometry) < find(&ports));
+        drop(client);
+        server.await.unwrap().unwrap();
     }
 
     /// Running between `configure` and `stop`; `configure` fails while the third field is set.

@@ -1,7 +1,7 @@
 //! Single-display macOS host for the Apple RFB and High Performance media layers.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     ffi::{c_int, c_void},
     net::{IpAddr, SocketAddr, UdpSocket},
     ptr::NonNull,
@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use tracing::{info, warn};
 
 use crate::{
+    display::apple::{DisplayRequest, RequestedMode},
     hp::{
         negotiation::{self, Answer, AnswerParams, Offer},
         packetizer::{Packetizer, PacketizerConfig, rtp_timestamp},
@@ -25,7 +26,7 @@ use crate::{
     },
     input::{InputFactory, InputSink, ScrollEvent},
     rfb::{
-        AppliedDisplay, SessionId,
+        AppliedDisplay, DisplayControl, SessionId,
         media::{HpBackend, KEY_LEN, MediaAnswer, MediaPorts, MediaStreamConfig},
         session::canonical_ip,
     },
@@ -77,11 +78,12 @@ impl Display {
     pub fn capture_factory(self) -> FrameSourceFactory {
         Arc::new(move || {
             let (width, height) = self.extent;
-            let source = Capture {
+            let mut source = Capture {
                 display: self,
                 frame: Frame { width, height, pixels: vec![0; usize::from(width) * usize::from(height)] },
                 last: Instant::now() - PERIOD,
             };
+            source.capture();
             Ok(Box::new(source))
         })
     }
@@ -120,13 +122,52 @@ impl Capture {
 }
 
 impl FrameSource for Capture {
-    fn size(&self) -> Extent { self.display.extent }
+    fn size(&self) -> Extent { (self.frame.width, self.frame.height) }
     fn advance(&mut self) -> bool {
         if self.last.elapsed() < PERIOD { return false; }
         self.last = Instant::now();
         self.capture()
     }
     fn frame(&self) -> &Frame { &self.frame }
+
+    fn set_mirrored_extent(&mut self, width: u16, height: u16) -> bool {
+        if self.size() != (width, height) {
+            self.frame = Frame { width, height, pixels: vec![0; usize::from(width) * usize::from(height)] };
+            self.last = Instant::now() - PERIOD;
+        }
+        true
+    }
+}
+
+/// Per-session geometry for the scaled mirror. The host display mode never changes.
+#[derive(Default)]
+pub struct MirrorModes(Mutex<HashMap<SessionId, AppliedDisplay>>);
+
+fn requested_geometry(mode: &RequestedMode) -> Result<AppliedDisplay> {
+    let (w, h) = (mode.pixel_width, mode.pixel_height);
+    let (pw, ph) = (mode.point_width, mode.point_height);
+    // Bound allocation/encoder dimensions before converting to signed wire rectangles.
+    ensure!((2..=4096).contains(&w) && (2..=4096).contains(&h)
+        && w * h <= 4096 * 2160 && w.is_multiple_of(2) && h.is_multiple_of(2),
+        "mirror dimensions are outside the supported HEVC range");
+    ensure!((1..=w).contains(&pw) && (1..=h).contains(&ph),
+        "invalid mirror logical dimensions");
+    Ok(AppliedDisplay { pixels: (w as u16, h as u16), points: (pw as u16, ph as u16), scale: mode.scale() })
+}
+
+impl DisplayControl for MirrorModes {
+    fn configure(&self, session: SessionId, request: &DisplayRequest) -> Result<Option<AppliedDisplay>> {
+        let mode = request.displays.first().and_then(|display| display.preferred())
+            .context("no preferred mirror display mode")?;
+        let applied = requested_geometry(mode)?;
+        self.0.lock().unwrap().insert(session, applied);
+        Ok(Some(applied))
+    }
+
+    fn restore(&self, session: SessionId) -> Result<()> {
+        self.0.lock().unwrap().remove(&session);
+        Ok(())
+    }
 }
 
 struct Input {
@@ -224,6 +265,7 @@ impl Drop for Encoder {
 
 pub struct MacHp {
     display: Display,
+    modes: Arc<MirrorModes>,
     bind: SocketAddr,
     bitrate: i32,
     slot: Mutex<Option<Media>>,
@@ -248,11 +290,11 @@ impl Drop for Media {
 }
 
 impl MacHp {
-    pub fn new(display: Display, ip: IpAddr, port: u16, bitrate: Option<u64>) -> Result<Self> {
+    pub fn new(display: Display, modes: Arc<MirrorModes>, ip: IpAddr, port: u16, bitrate: Option<u64>) -> Result<Self> {
         ensure!(port != 0 && port < 65534, "invalid HP port");
         let bitrate = bitrate.unwrap_or(4_000_000).clamp(200_000, 25_000_000) as i32;
         Encoder::new(display.extent, bitrate)?;
-        Ok(Self { display, bind: SocketAddr::new(ip, port), bitrate, slot: Mutex::new(None) })
+        Ok(Self { display, modes, bind: SocketAddr::new(ip, port), bitrate, slot: Mutex::new(None) })
     }
 }
 
@@ -271,7 +313,10 @@ impl HpBackend for MacHp {
         ensure!(!slot.as_ref().is_some_and(|s| s.owner != owner && s.running()), "media is in use");
         let video_offer = Offer::parse(&config.video1.offer).context("video media offer")?;
         let audio_offer = Offer::parse(&config.audio.offer).context("audio media offer")?;
-        let (w, h) = self.display.extent;
+        let applied = self.modes.0.lock().unwrap().get(&owner).copied().unwrap_or(AppliedDisplay {
+            pixels: self.display.extent, points: self.display.extent, scale: 1.0,
+        });
+        let (w, h) = applied.pixels;
         let params = |ssrc| AnswerParams { ssrc, local: None, stream_size: (w.into(), h.into()) };
         let video = negotiation::answer_macos_video(&video_offer, &params(rand::random()))?;
         let audio = negotiation::answer_macos_audio(&audio_offer, &params(rand::random()))?;
@@ -285,7 +330,8 @@ impl HpBackend for MacHp {
         let (start_worker, stop_worker) = (start.clone(), stop.clone());
         let tx_key = config.video1.key_server_to_viewer;
         let rx_key = config.video1.key_viewer_to_server;
-        let (display, bitrate, answer) = (self.display, self.bitrate, video.clone());
+        let display = Display { extent: applied.pixels, ..self.display };
+        let (bitrate, answer) = (self.bitrate, video.clone());
         let handle = thread::Builder::new().name("macos-hp".into()).spawn(move || {
             while !start_worker.load(Ordering::Relaxed) {
                 if stop_worker.load(Ordering::Relaxed) { return; }
@@ -297,7 +343,7 @@ impl HpBackend for MacHp {
         })?;
         *slot = Some(Media { owner, start, stop, handle: Some(handle) });
         Ok(Some(MediaAnswer {
-            display: Some(AppliedDisplay { pixels: (w, h), points: (w, h), scale: 1.0 }),
+            display: Some(applied),
             flags: 1, audio: audio.bytes, video1: video.bytes, video2: vec![],
         }))
     }
@@ -412,5 +458,26 @@ impl Stream {
             thread::sleep(PERIOD.saturating_sub(tick.elapsed()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_replies_with_the_exact_moor_retina_geometry() {
+        let mut mode = RequestedMode {
+            pixel_width: 2560, pixel_height: 1640, point_width: 1280, point_height: 820,
+            refresh_hz: 30.0, flags: 0,
+        };
+        let applied = requested_geometry(&mode).unwrap();
+        assert_eq!(applied.pixels, (2560, 1640));
+        assert_eq!(applied.points, (1280, 820));
+        assert_eq!(applied.scale, 2.0);
+        mode.pixel_width = 2561;
+        assert!(requested_geometry(&mode).is_err());
+        mode.pixel_width = u32::MAX;
+        assert!(requested_geometry(&mode).is_err());
     }
 }

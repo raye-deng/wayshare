@@ -355,8 +355,10 @@ async fn run(s: Settings) -> Result<()> {
             cfg.input = Some(display.input_factory()?);
         }
         if s.hp.enabled && s.dev.hp_stub_dir.is_none() {
+            let modes = Arc::new(wayshare::server_macos::MirrorModes::default());
+            cfg.display = Some(modes.clone());
             cfg.hp = Some(Arc::new(wayshare::server_macos::MacHp::new(
-                display, s.listen.ip(), s.hp.port, s.hp.bitrate,
+                display, modes, s.listen.ip(), s.hp.port, s.hp.bitrate,
             )?));
         }
     }

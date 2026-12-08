@@ -15,6 +15,10 @@ pub trait FrameSource: Send {
     /// Advance to the next frame. Returns false if nothing changed.
     fn advance(&mut self) -> bool;
     fn frame(&self) -> &Frame;
+    /// Resizes an in-memory mirror rather than a physical/compositor output.
+    fn set_mirrored_extent(&mut self, _width: u16, _height: u16) -> bool {
+        false
+    }
     /// Regions changed by the last `advance` that returned true, as (x, y, w, h).
     fn damage(&self) -> Vec<(u16, u16, u16, u16)> {
         let (w, h) = self.size();
