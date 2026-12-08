@@ -351,10 +351,12 @@ async fn run(s: Settings) -> Result<()> {
         cfg.stream_encryption = true;
         let display = wayshare::server_macos::Display::primary()?;
         let virtual_output = s.hp.enabled && s.dev.hp_stub_dir.is_none();
-        cfg.frame_source = display.capture_factory(virtual_output);
+        // Apple VNC starts with a bitmap desktop. A viewer opts into a
+        // separate virtual screen with SetDisplayConfiguration or HP media.
+        cfg.frame_source = display.capture_factory();
         cfg.cursor_source = wayshare::server_macos::cursor_factory();
         if s.input.enabled {
-            cfg.input = Some(display.input_factory(virtual_output)?);
+            cfg.input = Some(display.input_factory()?);
         }
         if virtual_output {
             let modes = Arc::new(wayshare::server_macos::VirtualModes::new(display));

@@ -790,6 +790,9 @@ impl Session {
                         if let Some(target) = self.cfg.display.as_ref().and_then(|d| d.capture_target(self.id)) {
                             self.source.set_capture_target(target);
                             self.input.set_capture_target(target);
+                            if let Some(display) = answer.display {
+                                self.source.set_capture_extent(display.pixels.0, display.pixels.1);
+                            }
                         }
                         self.media_active = true;
                         self.hp_restarting = false;
@@ -1369,6 +1372,38 @@ mod tests {
             .unwrap()
             .unwrap();
         b
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn standard_bitmap_and_pointer_work_without_opt_in_on_hp_listener() {
+        use crate::source::{Frame, FrameSource};
+        struct Desktop(Frame);
+        impl FrameSource for Desktop {
+            fn size(&self) -> (u16, u16) { (self.0.width, self.0.height) }
+            fn advance(&mut self) -> bool { false }
+            fn frame(&self) -> &Frame { &self.0 }
+        }
+        let log = Arc::new(Log::default());
+        let mut cfg = test_config();
+        cfg.display = Some(Arc::new(FakeDisplay(log.clone())));
+        cfg.hp = Some(Arc::new(FakeHp(log.clone())));
+        let input = log.clone();
+        cfg.input = Some(Arc::new(move |_, _| Ok(Box::new(FakeInput(input.clone())))));
+        cfg.frame_source = Arc::new(|| Ok(Box::new(Desktop(Frame {
+            width: 64, height: 48, pixels: vec![0x0012_3456; 64 * 48],
+        }))));
+        let (mut client, server) = start(cfg).await.unwrap();
+        // Unchanged MOOR standard opts into bitmap encodings, not media.
+        client.write_all(&[2, 0, 0, 1, 0, 0, 0, 0]).await.unwrap();
+        client.write_all(&[3, 0, 0, 0, 0, 0, 0, 1, 0, 1]).await.unwrap();
+        let frame = read_msg(&mut client, 20).await;
+        assert_eq!(&frame[..16], &[0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(&frame[16..19], &[0x56, 0x34, 0x12]);
+        client.write_all(&[5, 0, 0, 8, 0, 9]).await.unwrap();
+        wait_until("standard pointer", || log.has("pointer 8")).await;
+        drop(client);
+        server.await.unwrap().unwrap();
+        assert!(!log.has("configure 7"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

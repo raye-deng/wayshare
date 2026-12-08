@@ -95,24 +95,23 @@ impl Display {
         Ok(Self { id, extent: (dim(w), dim(h)) })
     }
 
-    pub fn capture_factory(self, virtual_only: bool) -> FrameSourceFactory {
+    pub fn capture_factory(self) -> FrameSourceFactory {
         Arc::new(move || {
             let (width, height) = self.extent;
-            let mut source = Capture {
-                display: if virtual_only { Display { id: 0, ..self } } else { self },
-                exact: virtual_only,
+            // Capture begins in the authenticated session's frame loop.
+            Ok(Box::new(Capture {
+                display: self,
+                exact: false,
                 frame: Frame { width, height, pixels: vec![0; usize::from(width) * usize::from(height)] },
                 last: Instant::now() - PERIOD,
-            };
-            source.capture();
-            Ok(Box::new(source))
+            }))
         })
     }
 
-    pub fn input_factory(self, virtual_only: bool) -> Result<InputFactory> {
+    pub fn input_factory(self) -> Result<InputFactory> {
         ensure!(unsafe { ws_input_allowed() } != 0, "grant Accessibility access to wayshare");
         Ok(Arc::new(move |w, h| Ok(Box::new(Input {
-            display: if virtual_only { Display { id: 0, ..self } } else { self },
+            display: self,
             width: w,
             height: h,
             position: (0, 0),
@@ -177,8 +176,12 @@ impl FrameSource for Capture {
     fn frame(&self) -> &Frame { &self.frame }
 
     fn set_capture_target(&mut self, id: u32) {
-        self.display.id = id;
-        self.last = Instant::now() - PERIOD;
+        if !self.exact || self.display.id != id {
+            self.frame.pixels.fill(0);
+            self.display.id = id;
+            self.exact = true;
+            self.last = Instant::now() - PERIOD;
+        }
     }
 
     fn set_capture_extent(&mut self, width: u16, height: u16) -> bool {
