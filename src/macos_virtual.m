@@ -262,3 +262,27 @@ int ws_virtual_resize_primary(void *handle, void *token, uint32_t width, uint32_
     if (changePrimary(layout, NO) != kCGErrorSuccess || CGMainDisplayID() != layout->target) return -1;
     return result;
 }
+
+// Count visible desktop surfaces without recording app or window names.
+// Run after the virtual output is ready, not inside the mode transaction.
+void ws_virtual_visible_surfaces(uint32_t display, uint32_t counts[4]) {
+    @autoreleasepool {
+        CGRect target = CGDisplayBounds(display);
+        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly |
+                                                     kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+        if (!list) return;
+        for (NSDictionary *entry in (__bridge NSArray *)list) {
+            NSDictionary *bounds = entry[(__bridge NSString *)kCGWindowBounds];
+            CGRect window;
+            if (!bounds || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &window) ||
+                CGRectIsEmpty(window)) continue;
+            NSNumber *layer = entry[(__bridge NSString *)kCGWindowLayer];
+            NSString *owner = entry[(__bridge NSString *)kCGWindowOwnerName];
+            BOOL isDock = [owner isEqualToString:@"Dock"];
+            if (!isDock && (!layer || layer.intValue != 0)) continue;
+            BOOL visibleHere = CGRectIntersectsRect(target, window);
+            counts[(isDock ? 2 : 0) + !visibleHere]++;
+        }
+        CFRelease(list);
+    }
+}

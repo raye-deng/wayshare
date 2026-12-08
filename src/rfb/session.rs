@@ -92,6 +92,7 @@ pub async fn run(mut stream: TcpStream, cfg: Arc<Config>, id: SessionId) -> Resu
         cfg: cfg.clone(),
         peer,
         auth_key: hs.session_key,
+        input_key: hs.session_key,
         out: Output { wr, enc: None },
         keys,
         pf: PixelFormat::NATIVE,
@@ -236,6 +237,7 @@ struct Session {
     cfg: Arc<Config>,
     peer: SocketAddr,
     auth_key: [u8; 16],
+    input_key: [u8; 16],
     out: Output,
     keys: StreamKeys,
     pf: PixelFormat,
@@ -320,7 +322,7 @@ impl Session {
                 input_result("pointer", self.input.pointer(x as i32, y as i32, buttons));
             }
             ClientMessage::EncryptedEvent { flags, mut block } => {
-                ecb_decrypt(&self.auth_key, &mut block);
+                ecb_decrypt(&self.input_key, &mut block);
                 let raw_mouse = EventBlock::parse(&block).ok().and_then(|ev| ev.mouse);
                 record_mouse_stats(&mut self.input_stats, raw_mouse, false);
                 log_event_block("EncryptedEvent", flags, &block);
@@ -340,7 +342,7 @@ impl Session {
                     Ok(Event2::KeyMouse {
                         flags, mut block, ..
                     }) => {
-                        ecb_decrypt(&self.auth_key, &mut block);
+                        ecb_decrypt(&self.input_key, &mut block);
                         let raw_mouse = EventBlock::parse(&block).ok().and_then(|ev| ev.mouse);
                         record_mouse_stats(&mut self.input_stats, raw_mouse, true);
                         log_event_block("EventMessage2/V2", flags, &block);
@@ -854,6 +856,12 @@ impl Session {
     }
 
     async fn set_encryption(&mut self, cmd: u16, methods: &[u32]) -> Result<()> {
+        if cmd == 2 {
+            if let Some((key, _)) = *self.keys.lock().unwrap() {
+                self.input_key = key;
+            }
+            return Ok(());
+        }
         if !self.cfg.stream_encryption {
             warn!(
                 cmd,
@@ -1466,6 +1474,38 @@ mod tests {
         drop(client);
         server.await.unwrap().unwrap();
         assert!(!log.has("configure 7"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn apple_input_uses_the_post_rekey_record_key() {
+        let log = Arc::new(Log::default());
+        let input = log.clone();
+        let mut cfg = test_config();
+        cfg.stream_encryption = true;
+        cfg.input = Some(Arc::new(move |_, _| Ok(Box::new(FakeInput(input.clone())))));
+        let (mut client, server, login_key) = start_with_key(cfg).await.unwrap();
+        client.write_all(&[18, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1]).await.unwrap();
+        let ack = read_msg(&mut client, 52).await;
+        let mut wrapped: [u8; 32] = ack[20..52].try_into().unwrap();
+        ecb_decrypt(&login_key, &mut wrapped);
+        let key = wrapped[..16].try_into().unwrap();
+        let iv = wrapped[16..].try_into().unwrap();
+        client.write_all(&[18, 0, 0, 2, 0, 1, 0, 0]).await.unwrap();
+        let mut events = Vec::new();
+        for (flags, mut block) in [
+            (3, [0xff, 1, 0, 0, 0, 0x61, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0]),
+            (1, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 1, 0, 10, 0, 9]),
+        ] {
+            crate::rfb::dh::ecb_encrypt(&key, &mut block);
+            events.extend_from_slice(&[16, flags]);
+            events.extend_from_slice(&block);
+        }
+        let mut wire = Vec::new();
+        RecordWriter::new(&key, &iv).seal(&events, &mut wire);
+        client.write_all(&wire).await.unwrap();
+        wait_until("post-rekey input", || log.has("key true Some(0)") && log.has("pointer 10")).await;
+        drop(client);
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

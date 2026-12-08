@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn ws_virtual_create(serial: u32, id: *mut u32) -> *mut c_void;
     fn ws_virtual_mode(handle: *mut c_void, width: u32, height: u32, scale: u32, old_width: u32, old_height: u32) -> c_int;
     fn ws_virtual_destroy(handle: *mut c_void);
+    fn ws_virtual_visible_surfaces(display: u32, counts: *mut u32);
     fn ws_virtual_make_primary(display: u32) -> *mut c_void;
     fn ws_virtual_restore_primary(layout: *mut c_void);
     fn ws_virtual_audio_display(layout: *mut c_void) -> u32;
@@ -103,6 +104,8 @@ impl Display {
                 display: self,
                 exact: false,
                 frame: Frame { width, height, pixels: vec![0; usize::from(width) * usize::from(height)] },
+                scratch: Vec::new(),
+                damage: Vec::new(),
                 last: Instant::now() - PERIOD,
             }))
         })
@@ -147,23 +150,45 @@ struct Capture {
     display: Display,
     exact: bool,
     frame: Frame,
+    scratch: Vec<u32>,
+    damage: Vec<(u16, u16, u16, u16)>,
     last: Instant,
 }
 
 impl Capture {
     fn capture(&mut self) -> bool {
         if self.display.id == 0 { return false; }
-        // The pixel vector is width * height; C only accesses it synchronously.
-        unsafe {
-            ws_capture(
-                self.display.id,
-                self.frame.pixels.as_mut_ptr(),
-                self.frame.width.into(),
-                self.frame.height.into(),
-                self.exact.into(),
-            ) != 0
+        // C only writes the caller-owned scratch buffer synchronously.
+        let (w, h) = self.size();
+        self.scratch.resize(usize::from(w) * usize::from(h), 0);
+        if unsafe {
+            ws_capture(self.display.id, self.scratch.as_mut_ptr(), w.into(), h.into(), self.exact.into())
+        } == 0 {
+            return false;
         }
+        self.damage.clear();
+        if let Some(rect) = bitmap_damage(&self.frame.pixels, &self.scratch, w) {
+            self.damage.push(rect);
+            std::mem::swap(&mut self.frame.pixels, &mut self.scratch);
+            return true;
+        }
+        false
     }
+}
+
+fn bitmap_damage(old: &[u32], new: &[u32], width: u16) -> Option<(u16, u16, u16, u16)> {
+    let w = usize::from(width);
+    let (mut left, mut top) = (w, new.len() / w);
+    let (mut right, mut bottom) = (0, 0);
+    for (y, (a, b)) in old.chunks_exact(w).zip(new.chunks_exact(w)).enumerate() {
+        if a == b { continue; }
+        let changed = a.iter().zip(b);
+        left = left.min(changed.clone().position(|(a, b)| a != b).unwrap());
+        right = right.max(w - changed.rev().position(|(a, b)| a != b).unwrap());
+        top = top.min(y);
+        bottom = y + 1;
+    }
+    (left < right).then(|| (left as u16, top as u16, (right-left) as u16, (bottom-top) as u16))
 }
 
 impl FrameSource for Capture {
@@ -174,6 +199,7 @@ impl FrameSource for Capture {
         self.capture()
     }
     fn frame(&self) -> &Frame { &self.frame }
+    fn damage(&self) -> Vec<(u16, u16, u16, u16)> { self.damage.clone() }
 
     fn set_capture_target(&mut self, id: u32) {
         if !self.exact || self.display.id != id {
@@ -292,7 +318,26 @@ impl VirtualModes {
 }
 
 fn requested_geometry(mode: &RequestedMode) -> Result<AppliedDisplay> {
-    validated_geometry(mode.pixel_width, mode.pixel_height, mode.point_width, mode.point_height)
+    let (w, h) = (mode.pixel_width, mode.pixel_height);
+    let (pw, ph) = (mode.point_width, mode.point_height);
+    ensure!((2..=16384).contains(&w) && (2..=16384).contains(&h)
+        && pw > 0 && ph > 0 && w.is_multiple_of(2) && h.is_multiple_of(2),
+        "invalid requested display dimensions");
+    ensure!((w == pw && h == ph) || (w == pw.saturating_mul(2) && h == ph.saturating_mul(2)),
+        "virtual display requires a 1x or 2x backing scale");
+    let density = w / pw;
+    let limit = (4096.0 / f64::from(w)).min(4096.0 / f64::from(h))
+        .min(((4096.0 * 2160.0) / (f64::from(w) * f64::from(h))).sqrt()).min(1.0);
+    let align = |v: u32| {
+        let points = (f64::from(v) * limit).floor() as u32;
+        if density == 1 { points & !1 } else { points }
+    };
+    let (pw, ph) = (align(pw), align(ph));
+    if limit < 1.0 {
+        info!(requested = ?(w, h), fitted = ?(pw * density, ph * density),
+            "fitted MOOR resolution to the Mac HEVC bounds");
+    }
+    validated_geometry(pw * density, ph * density, pw, ph)
 }
 
 fn validated_geometry(w: u32, h: u32, pw: u32, ph: u32) -> Result<AppliedDisplay> {
@@ -709,6 +754,11 @@ impl Stream {
                 if types.iter().any(|kind| (16..=23).contains(kind)) {
                     info!(ssrc = self.answer.ssrc, nal_types = ?types, packets = packets - before,
                         "sent first macOS HEVC random-access picture");
+                    let mut counts = [0u32; 4];
+                    unsafe { ws_virtual_visible_surfaces(self.display.id, counts.as_mut_ptr()) };
+                    let [windows_on_output, windows_elsewhere, dock_on_output, dock_elsewhere] = counts;
+                    info!(display_id = self.display.id, windows_on_output, windows_elsewhere,
+                        dock_on_output, dock_elsewhere, "virtual desktop surface placement");
                     reported_keyframe = true;
                 }
             }
@@ -728,6 +778,28 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_bitmap_damage_ignores_identical_frames() {
+        let old = [0; 16];
+        let mut changed = old;
+        assert_eq!(bitmap_damage(&old, &changed, 4), None);
+        changed[9] = 1;
+        changed[10] = 1;
+        assert_eq!(bitmap_damage(&old, &changed, 4), Some((1, 2, 2, 1)));
+    }
+
+    #[test]
+    fn fits_percent_resolution_without_changing_retina_density() {
+        let mode = RequestedMode {
+            pixel_width: 5120, pixel_height: 2880, point_width: 2560, point_height: 1440,
+            refresh_hz: 60.0, flags: 0,
+        };
+        let mode = requested_geometry(&mode).unwrap();
+        assert_eq!(mode.scale, 2.0);
+        assert!(mode.pixels.0 <= 4096);
+        assert!((f64::from(mode.pixels.0) / f64::from(mode.pixels.1) - 16.0 / 9.0).abs() < 0.003);
+    }
 
     #[test]
     fn retina_wire_pixels_reach_bottom_right_without_clamping_to_dock() {
