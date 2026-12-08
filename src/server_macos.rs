@@ -404,7 +404,7 @@ impl MacHp {
     pub fn new(modes: Arc<VirtualModes>, ip: IpAddr, port: u16, bitrate: Option<u64>, audio: bool) -> Result<Self> {
         ensure!(port != 0 && port < 65534, "invalid HP port");
         let bitrate = bitrate.unwrap_or(4_000_000).clamp(200_000, 25_000_000) as i32;
-        Encoder::new(display.extent, bitrate)?;
+        Encoder::new(modes.initial.pixels, bitrate)?;
         Ok(Self { modes, audio, bind: SocketAddr::new(ip, port), bitrate, slot: Mutex::new(None) })
     }
 }
