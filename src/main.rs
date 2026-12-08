@@ -340,6 +340,8 @@ async fn run(s: Settings) -> Result<()> {
     #[cfg(target_os = "macos")]
     if !s.dev.test_pattern {
         ensure_macos_credentials(&cfg)?;
+        // MOOR waits for the encrypted RFB record layer before starting media.
+        cfg.stream_encryption = true;
         let display = wayshare::server_macos::Display::primary()?;
         cfg.frame_source = display.capture_factory();
         if s.input.enabled {
